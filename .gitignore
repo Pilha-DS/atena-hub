@@ -1,0 +1,30 @@
+# ---- Gradle / Kotlin ----
+.gradle/
+build/
+.kotlin/
+captures/
+*.hprof
+
+# ---- Configuração local e segredos ----
+.env
+local.properties
+*.jks
+*.keystore
+
+# ---- Dados locais do hub ----
+data/
+blobs/
+*.db
+*.db-shm
+*.db-wal
+
+# ---- IDE / sistema ----
+.idea/
+*.iml
+.DS_Store
+*.swp
+*~
+
+# ---- Logs / temporários ----
+*.log
+.tmp/
