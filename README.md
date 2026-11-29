@@ -12,7 +12,7 @@ app continua funcionando e sincroniza quando voltar.
 - Kotlin + [Ktor](https://ktor.io) + SQLite (um único container, um volume)
 - **Contas multiusuário** com token por aparelho (o token master legado vira o
   usuário `owner`), isolamento por conta e cadastro controlado ou público
-- **Streams universais** (Protocolo v1 em [`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Notes/blob/main/PROTOCOL.md)):
+- **Streams universais** (Protocolo v1 em [`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Connections/blob/main/PROTOCOL.md)):
   um snapshot opaco por `(app_id, atena_id)`, com revisão, LWW, 409 e blobs
 - Conflito resolvido por **LWW** (`updatedTime` do cliente vence)
 - Notas criptografadas trafegam e ficam armazenadas **apenas como ciphertext**
@@ -114,7 +114,7 @@ O caminho novo é **aditivo**: `/api/v1/sync`, `/api/v1/tools/agenda/*`,
 `/api/v1/store/*` e `/api/v1/blobs/*` continuam iguais. Quem quer o contrato
 universal usa `/api/v1/auth/*` e `/api/v1/apps/*`; a especificação canônica
 (identidade, envelope, erros, limites e os modos Hub/Sync/ambos) está em
-[`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Notes/blob/main/PROTOCOL.md).
+[`PROTOCOL.md`](https://github.com/Pilha-DS/Atena-Connections/blob/main/PROTOCOL.md).
 
 ### Contas
 
@@ -331,7 +331,7 @@ entre aparelhos de redes diferentes. Presença publica onde o aparelho está
 (LAN, papel AP, capacidades) com TTL de 15–600 s; rendezvous troca o endereço
 observado em até 120 s; e o relay guarda frames opacos de até 256 KiB (fila de
 500, TTL de 300 s) quando o NAT impede o direto. Tudo é escopado pela conta do
-token. O contrato completo está em [PROTOCOL.md](https://github.com/Pilha-DS/Atena-Notes/blob/main/PROTOCOL.md#10-presença-rendezvous-e-relay-hub).
+token. O contrato completo está em [PROTOCOL.md](https://github.com/Pilha-DS/Atena-Connections/blob/main/PROTOCOL.md#10-presença-rendezvous-e-relay-hub).
 
 ## Armazenamento universal
 
