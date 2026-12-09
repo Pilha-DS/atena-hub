@@ -21,24 +21,45 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
+import io.ktor.server.plugins.origin
 import io.ktor.server.request.header
 import io.ktor.server.request.receiveParameters
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondRedirect
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import org.slf4j.LoggerFactory
 import java.security.MessageDigest
 import java.util.Base64
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+private val log = LoggerFactory.getLogger("AtenaHubAdmin")
+
+/** Cookie name of the operator session; distinct from any client token. */
+private const val SESSION_COOKIE = "atena_admin"
+private const val SESSION_TTL_MS = 12L * 60 * 60 * 1000L
+
+/** Guessing the operator password is the only way in, so it is throttled. */
+private val adminLimiter = RateLimiter(maxAttempts = 8)
 
 /**
- * The admin screen: one page, server-rendered, no JavaScript and no accounts.
+ * The admin screen: server-rendered HTML, no JavaScript.
  *
  * Regular clients never see it — they keep authenticating with a token. The
  * login exists only for the person running the hub, and the credentials come
  * from `ADMIN_USER` / `ADMIN_PASSWORD`. Without both variables the route
  * answers 404, so the page cannot exist with an empty password.
+ *
+ * Two ways in, both against the same environment pair:
+ *
+ *  - the HTML form in `/admin/login`, which sets a signed, HttpOnly cookie
+ *    (12 h, SameSite=Strict). This is what a browser uses, so nobody has to
+ *    type the password into the browser's native dialog;
+ *  - HTTP Basic, kept for `curl`, scripts and bookmarks that already work.
  *
  * What it answers, which is why it exists:
  *
@@ -54,18 +75,78 @@ fun Route.adminRoutes(
 ) {
 
     get("/admin") {
-        if (!call.requireAdmin(config)) return@get
+        if (!config.adminEnabled) {
+            call.respond(HttpStatusCode.NotFound, ErrorResponse("not found"))
+            return@get
+        }
+        if (!call.adminAuthenticated(config)) {
+            // No `WWW-Authenticate` on purpose: the page owns the login form,
+            // so the browser must not open its native credential dialog.
+            call.respondHtml(loginPage(config, error = null), HttpStatusCode.Unauthorized)
+            return@get
+        }
         call.respondHtml(renderDashboard(config, database, storeService, appStreamService))
+    }
+
+    get("/admin/login") {
+        if (!config.adminEnabled) {
+            call.respond(HttpStatusCode.NotFound, ErrorResponse("not found"))
+            return@get
+        }
+        if (call.adminAuthenticated(config)) {
+            call.respondRedirect("/admin")
+            return@get
+        }
+        call.respondHtml(
+            loginPage(config, error = null, justLeft = call.request.queryParameters["left"] == "1")
+        )
+    }
+
+    post("/admin/login") {
+        if (!config.adminEnabled) {
+            call.respond(HttpStatusCode.NotFound, ErrorResponse("not found"))
+            return@post
+        }
+        if (crossSite(call)) return@post
+        val form = call.receiveParameters()
+        val username = form["username"].orEmpty()
+        val password = form["password"].orEmpty()
+        val key = "admin-login:${call.remoteHost()}"
+        if (adminLimiter.hit(key)) {
+            call.respondHtml(
+                loginPage(config, "Muitas tentativas. Espere um minuto e tente de novo."),
+                HttpStatusCode.TooManyRequests
+            )
+            return@post
+        }
+        if (!config.credentialsMatch(username, password)) {
+            log.info("admin login failed from {}", call.remoteHost())
+            call.respondHtml(
+                loginPage(config, "Usuário ou senha inválidos.", typedUser = username),
+                HttpStatusCode.Unauthorized
+            )
+            return@post
+        }
+        adminLimiter.reset(key)
+        val expiresAt = System.currentTimeMillis() + SESSION_TTL_MS
+        call.setSessionCookie(config, expiresAt)
+        log.info("admin login from {}", call.remoteHost())
+        call.respondRedirect("/admin")
+    }
+
+    get("/admin/logout") {
+        call.logout(config)
+    }
+
+    post("/admin/logout") {
+        call.logout(config)
     }
 
     post("/admin/tokens") {
         if (!call.requireAdmin(config)) return@post
         // A form posted by another origin is refused: the browser would send
-        // the cached basic-auth credentials along with it.
-        if (call.request.header("Sec-Fetch-Site") == "cross-site") {
-            call.respond(HttpStatusCode.Forbidden, ErrorResponse("cross-site request refused"))
-            return@post
-        }
+        // the cached credentials along with it.
+        if (crossSite(call)) return@post
         val form = call.receiveParameters()
         val created = database.createToken(form["label"].orEmpty(), form["scope"].orEmpty())
         call.respondHtml(renderCreatedToken(created))
@@ -73,10 +154,7 @@ fun Route.adminRoutes(
 
     post("/admin/tokens/{id}/revoke") {
         if (!call.requireAdmin(config)) return@post
-        if (call.request.header("Sec-Fetch-Site") == "cross-site") {
-            call.respond(HttpStatusCode.Forbidden, ErrorResponse("cross-site request refused"))
-            return@post
-        }
+        if (crossSite(call)) return@post
         val id = call.parameters["id"]?.toLongOrNull()
         if (id == null) {
             call.respond(HttpStatusCode.BadRequest, ErrorResponse("invalid token id"))
@@ -101,7 +179,7 @@ fun Route.adminRoutes(
             call.respondHtml(
                 renderDashboard(
                     config, database, storeService, appStreamService,
-                    notice = "Não criado: $problem"
+                    notice = "Não criado: $problem", noticeError = true
                 )
             )
             return@post
@@ -114,7 +192,8 @@ fun Route.adminRoutes(
                     "Não criado: usuário \"$username\" já existe ou é inválido."
                 } else {
                     "Conta \"$username\" criada."
-                }
+                },
+                noticeError = created == null
             )
         )
     }
@@ -124,13 +203,11 @@ fun Route.adminRoutes(
         if (crossSite(call)) return@post
         val id = call.parameters["id"]?.toLongOrNull() ?: return@post badId(call)
         val target = database.userById(id)
-        // Disabling the owner would lock the server's own boot token out of the
-        // admin-created data; it is the one account the screen cannot touch.
         if (target?.username == Database.OWNER_USERNAME) {
             call.respondHtml(
                 renderDashboard(
                     config, database, storeService, appStreamService,
-                    notice = "A conta \"owner\" não pode ser desativada."
+                    notice = "A conta \"owner\" não pode ser desativada.", noticeError = true
                 )
             )
             return@post
@@ -153,7 +230,8 @@ fun Route.adminRoutes(
             call.respondHtml(
                 renderDashboard(
                     config, database, storeService, appStreamService,
-                    notice = "Senha curta: mínimo de ${config.passwordMin} caracteres."
+                    notice = "Senha curta: mínimo de ${config.passwordMin} caracteres.",
+                    noticeError = true
                 )
             )
             return@post
@@ -180,7 +258,7 @@ fun Route.adminRoutes(
             call.respondHtml(
                 renderDashboard(
                     config, database, storeService, appStreamService,
-                    notice = "Conta não encontrada."
+                    notice = "Conta não encontrada.", noticeError = true
                 )
             )
             return@post
@@ -200,40 +278,123 @@ fun Route.adminRoutes(
             )
         )
     }
+}
 
-    /**
-     * Only clears the credentials the browser cached: basic auth has no session
-     * to destroy, so answering 401 with a challenge makes the browser ask again.
-     */
-    get("/admin/logout") {
-        call.response.header(HttpHeaders.WWWAuthenticate, "Basic realm=\"Atena Hub\", charset=\"UTF-8\"")
-        call.respond(HttpStatusCode.Unauthorized, ErrorResponse("logged out"))
-    }
+// ---------------------------------------------------------------------------
+// Session
+// ---------------------------------------------------------------------------
+
+/**
+ * Both entry points, one check. A browser brings the cookie; a script brings
+ * `Authorization: Basic`. Anything else is not the operator.
+ */
+private fun ApplicationCall.adminAuthenticated(config: Config): Boolean {
+    if (!config.adminEnabled) return false
+    if (sessionValid(config, request.cookies[SESSION_COOKIE])) return true
+    val header = request.headers[HttpHeaders.Authorization]
+    val credentials = header?.takeIf { it.startsWith("Basic ", ignoreCase = true) }
+        ?.let { decodeBasic(it.substring(6).trim()) }
+    return credentials != null && config.credentialsMatch(credentials.first, credentials.second)
 }
 
 /**
  * Basic auth against the environment. Both fields are compared in constant
  * time with `MessageDigest.isEqual`, so a wrong password cannot be discovered
- * by timing, and the realm is answered by [respond] itself.
+ * by timing.
  */
 private suspend fun ApplicationCall.requireAdmin(config: Config): Boolean {
+    if (adminAuthenticated(config)) return true
     if (!config.adminEnabled) {
         respond(HttpStatusCode.NotFound, ErrorResponse("not found"))
         return false
     }
-    val header = request.headers[HttpHeaders.Authorization]
-    val credentials = header?.takeIf { it.startsWith("Basic ", ignoreCase = true) }
-        ?.let { decodeBasic(it.substring(6).trim()) }
-
     // Same answer for "no header" and "wrong password": the client learns
-    // nothing about which half was wrong.
-    val userOk = credentials != null && matches(config.adminUser.orEmpty(), credentials.first)
-    val passOk = credentials != null && matches(config.adminPassword.orEmpty(), credentials.second)
-    if (userOk && passOk) return true
-
+    // nothing about which half was wrong. The challenge is still sent so that
+    // `curl -u` keeps working; browsers that reached the form never see it.
     response.header(HttpHeaders.WWWAuthenticate, "Basic realm=\"Atena Hub\", charset=\"UTF-8\"")
     respond(HttpStatusCode.Unauthorized, ErrorResponse("admin login required"))
     return false
+}
+
+/**
+ * Drops the cookie session. When the browser authenticated with Basic instead,
+ * answering 401 with a challenge is the only way to make it forget the
+ * credentials it cached.
+ */
+private suspend fun ApplicationCall.logout(config: Config) {
+    val usedBasic = request.headers[HttpHeaders.Authorization]
+        ?.startsWith("Basic ", ignoreCase = true) == true
+    response.header(HttpHeaders.SetCookie, clearSessionCookie(this))
+    if (usedBasic) {
+        response.header(HttpHeaders.WWWAuthenticate, "Basic realm=\"Atena Hub\", charset=\"UTF-8\"")
+        respond(HttpStatusCode.Unauthorized, ErrorResponse("logged out"))
+        return
+    }
+    respondRedirect("/admin/login?left=1")
+}
+
+/**
+ * The cookie is written by hand instead of through Ktor's `Cookie` type: that
+ * one adds its `$x-enc` marker, and these attributes are security-relevant
+ * enough to stay readable in the response.
+ */
+private fun setSessionCookie(call: ApplicationCall, config: Config, expiresAt: Long): String =
+    buildString {
+        append(SESSION_COOKIE).append('=').append(sessionToken(config, expiresAt))
+        append("; Path=/admin")
+        append("; Max-Age=").append(SESSION_TTL_MS / 1000L)
+        append("; HttpOnly")
+        // The panel only posts from its own pages; a strict cookie is what
+        // keeps a third-party page from riding the session.
+        append("; SameSite=Strict")
+        if (call.isHttps()) append("; Secure")
+    }
+
+private fun clearSessionCookie(call: ApplicationCall): String = buildString {
+    append(SESSION_COOKIE).append('=')
+    append("; Path=/admin; Max-Age=0; HttpOnly; SameSite=Strict")
+    if (call.isHttps()) append("; Secure")
+}
+
+private fun ApplicationCall.setSessionCookie(config: Config, expiresAt: Long) {
+    response.header(HttpHeaders.SetCookie, setSessionCookie(this, config, expiresAt))
+}
+
+/**
+ * The signing key is derived from the configured pair, so changing
+ * `ADMIN_USER`/`ADMIN_PASSWORD` invalidates every open session — which is what
+ * an operator expects after rotating the password.
+ */
+private fun sessionKey(config: Config): ByteArray =
+    sha256Hex("atena-admin-session\u0000${config.adminUser}\u0000${config.adminPassword}")
+        .toByteArray(Charsets.US_ASCII)
+
+private fun sessionToken(config: Config, expiresAt: Long): String {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(sessionKey(config), "HmacSHA256"))
+    val signature = mac.doFinal(expiresAt.toString().toByteArray(Charsets.US_ASCII))
+    return "v1.$expiresAt.${signature.joinToString("") { "%02x".format(it) }}"
+}
+
+private fun sessionValid(config: Config, value: String?): Boolean {
+    if (value.isNullOrBlank()) return false
+    val parts = value.split('.')
+    if (parts.size != 3 || parts[0] != "v1") return false
+    val expiresAt = parts[1].toLongOrNull() ?: return false
+    if (expiresAt <= System.currentTimeMillis()) return false
+    val expected = sessionToken(config, expiresAt)
+    return MessageDigest.isEqual(expected.toByteArray(), value.toByteArray())
+}
+
+private fun Config.credentialsMatch(username: String, password: String): Boolean =
+    MessageDigest.isEqual(adminUser.orEmpty().toByteArray(), username.toByteArray()) &&
+        MessageDigest.isEqual(adminPassword.orEmpty().toByteArray(), password.toByteArray())
+
+/** `Secure` only when the request is really https: a LAN hub is plain http. */
+private fun ApplicationCall.isHttps(): Boolean {
+    val scheme = request.headers["X-Forwarded-Proto"]?.substringBefore(',')?.trim()
+        ?: runCatching { request.origin.scheme }.getOrNull().orEmpty()
+    return scheme.equals("https", ignoreCase = true)
 }
 
 private fun decodeBasic(value: String): Pair<String, String>? = runCatching {
@@ -242,13 +403,104 @@ private fun decodeBasic(value: String): Pair<String, String>? = runCatching {
     if (separator < 0) null else decoded.substring(0, separator) to decoded.substring(separator + 1)
 }.getOrNull()
 
-private fun matches(expected: String, provided: String): Boolean =
-    MessageDigest.isEqual(expected.toByteArray(), provided.toByteArray())
-
-private suspend fun ApplicationCall.respondHtml(html: String) {
+private suspend fun ApplicationCall.respondHtml(html: String, status: HttpStatusCode = HttpStatusCode.OK) {
     // The page lists tokens and device addresses: never let a proxy keep it.
     response.header(HttpHeaders.CacheControl, "no-store")
-    respondText(html, ContentType.Text.Html)
+    respondText(html, ContentType.Text.Html, status)
+}
+
+private fun ApplicationCall.remoteHost(): String = runCatching {
+    request.origin.remoteHost
+}.getOrDefault("")
+
+// ---------------------------------------------------------------------------
+// Login page
+// ---------------------------------------------------------------------------
+
+private fun loginPage(
+    config: Config,
+    error: String?,
+    typedUser: String = "",
+    justLeft: Boolean = false
+): String {
+    val errorHtml = error?.let {
+        """<p class="form-error" role="alert">${escapeHtml(it)}</p>"""
+    }.orEmpty()
+    val leftHtml = if (justLeft) {
+        """<p class="notice" role="status">Você saiu do painel. Feche o navegador
+        se estiver em uma máquina compartilhada.</p>"""
+    } else {
+        ""
+    }
+
+    return """
+        <!doctype html>
+        <html lang="pt-BR">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="color-scheme" content="dark">
+          <meta name="robots" content="noindex">
+          ${faviconLink()}
+          <title>Entrar · Atena Hub Admin</title>
+          <style>${atenaStyle()}</style>
+        </head>
+        <body>
+          <header class="topbar">
+            <div class="wrap topbar-inner">
+              <a class="brand" href="/" aria-label="Atena Hub, início">
+                ${brandMark()}
+                <span class="brand-text">
+                  <strong>Atena Hub</strong>
+                  <span>painel do administrador</span>
+                </span>
+              </a>
+              <div class="header-actions">
+                <a class="btn btn-text btn-sm" href="/">Início</a>
+              </div>
+            </div>
+          </header>
+
+          <main class="login-wrap">
+            <div class="login-card">
+              <h1>Entrar no painel</h1>
+              <p class="lead">Use o usuário e a senha do operador deste servidor.</p>
+              $leftHtml
+              $errorHtml
+              <form method="post" action="/admin/login" class="form">
+                <div class="field">
+                  <label for="username">Usuário</label>
+                  <input id="username" type="text" name="username" value="${escapeHtml(typedUser)}"
+                         autocomplete="username" spellcheck="false" required autofocus>
+                </div>
+                <div class="field">
+                  <label for="password">Senha</label>
+                  <input id="password" type="password" name="password"
+                         autocomplete="current-password" required>
+                </div>
+                <button type="submit" class="btn btn-primary btn-block">Entrar</button>
+              </form>
+              <p class="small muted">
+                Não é uma conta do banco: a credencial vem de
+                <code>ADMIN_USER</code> e <code>ADMIN_PASSWORD</code> no ambiente do
+                servidor (o <code>.env</code> do <code>docker compose</code>).
+                Alterar as duas encerra as sessões abertas.
+              </p>
+            </div>
+          </main>
+
+          <footer class="site-footer">
+            <div class="wrap footer-inner">
+              <span class="muted small">Atena Hub v${escapeHtml(BuildInfo.VERSION)} · GPL-3.0</span>
+              <ul class="footer-links">
+                <li><a href="/">Início</a></li>
+                <li><a href="/health">Status</a></li>
+              </ul>
+            </div>
+          </footer>
+        </body>
+        </html>
+    """.trimIndent()
 }
 
 // ---------------------------------------------------------------------------
@@ -278,7 +530,8 @@ private fun renderDashboard(
     database: Database,
     storeService: StoreService,
     appStreamService: AppStreamService,
-    notice: String? = null
+    notice: String? = null,
+    noticeError: Boolean = false
 ): String {
     val data = runCatching {
         database.read { connection ->
@@ -316,13 +569,13 @@ private fun renderDashboard(
         }
         """
         <tr>
-          <td><strong>$name</strong><br><span class="muted mono">$id</span></td>
-          <td class="muted mono">${escapeHtml(device.ip)}</td>
-          <td>$created</td>
+          <td><strong>$name</strong><br><span class="mono">$id</span></td>
+          <td class="mono">${escapeHtml(device.ip)}</td>
+          <td class="nowrap">$created</td>
           <td>$stream</td>
           <td class="num">${device.pushed}</td>
           <td class="num">${device.pulled}</td>
-          <td class="num muted">${formatBytes(device.bytesIn)} ↑ · ${formatBytes(device.bytesOut)} ↓</td>
+          <td class="num muted nowrap">${formatBytes(device.bytesIn)} ↑ · ${formatBytes(device.bytesOut)} ↓</td>
           <td class="muted">${escapeHtml(device.tokenLabel.ifBlank { "—" })}</td>
           <td class="num muted">${device.rounds}</td>
         </tr>
@@ -343,7 +596,7 @@ private fun renderDashboard(
           <td class="num">${entry.pulled}</td>
           <td class="num muted">${formatBytes(entry.bytesIn)}</td>
           <td class="num muted">${formatBytes(entry.bytesOut)}</td>
-          <td class="muted mono">${escapeHtml(entry.ip)}</td>
+          <td class="mono">${escapeHtml(entry.ip)}</td>
           <td class="muted">${escapeHtml(entry.tokenLabel.ifBlank { "—" })}</td>
         </tr>
         """.trimIndent()
@@ -359,7 +612,7 @@ private fun renderDashboard(
         }
         val action = when {
             token.revoked -> ""
-            token.id == 0L -> """<span class="muted">token do boot</span>"""
+            token.id == 0L -> """<span class="muted small">token do boot</span>"""
             else -> """
                 <form method="post" action="/admin/tokens/${token.id}/revoke" class="inline">
                   <button type="submit" class="danger">Revogar</button>
@@ -399,7 +652,9 @@ private fun renderDashboard(
         """<tr><td colspan="7" class="muted">Nenhum app usou o armazenamento universal ainda.</td></tr>"""
     }
 
-    val noticeHtml = notice?.let { """<p class="notice">${escapeHtml(it)}</p>""" } ?: ""
+    val noticeHtml = notice?.let {
+        """<p class="notice${if (noticeError) " error" else ""}" role="status">${escapeHtml(it)}</p>"""
+    } ?: ""
 
     val userOptions = data.users
         .filterNot { it.disabled }
@@ -412,7 +667,7 @@ private fun renderDashboard(
             """<span class="tag ok">ativa</span>"""
         }
         val action = if (user.username == Database.OWNER_USERNAME) {
-            """<span class="muted">conta do boot</span>"""
+            """<span class="muted small">conta do boot</span>"""
         } else {
             """
             <form method="post" action="/admin/users/${user.id}/disable" class="inline">
@@ -431,7 +686,7 @@ private fun renderDashboard(
         """.trimIndent()
         """
         <tr>
-          <td><strong>${escapeHtml(user.username)}</strong><br><span class="muted mono">${escapeHtml(user.role)}</span></td>
+          <td><strong>${escapeHtml(user.username)}</strong><br><span class="mono">${escapeHtml(user.role)}</span></td>
           <td>$state</td>
           <td class="muted nowrap">${formatTime(user.createdAt)}</td>
           <td class="num">${user.streams}</td>
@@ -492,290 +747,493 @@ private fun renderDashboard(
         """<tr><td colspan="7" class="muted">Nenhum app usou o protocolo universal ainda.</td></tr>"""
     }
 
+    val activeUserTokens = data.userTokens.count { !it.revoked }
+    val activeTokens = data.tokens.count { !it.revoked }
+    val activeStreams = data.appStreams.count { !it.deleted }
+    val signupChip = if (config.signup == Config.SIGNUP_PUBLIC) {
+        """<span class="chip ok">cadastro aberto</span>"""
+    } else {
+        """<span class="chip">cadastro controlado</span>"""
+    }
+
     return """
         <!doctype html>
         <html lang="pt-BR">
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
-          <meta http-equiv="refresh" content="30">
+          <meta name="color-scheme" content="dark">
+          <meta name="robots" content="noindex">
+          ${faviconLink()}
           <title>Atena Hub · Admin</title>
-          <style>
-            body { font-family: system-ui, sans-serif; margin: 0; padding: 32px 24px;
-                   background: #17191c; color: #e8eaed; }
-            main { max-width: 1080px; margin: 0 auto; }
-            h1 { font-size: 1.35rem; margin: 0 0 4px; }
-            h2 { font-size: 1.05rem; margin: 32px 0 10px; }
-            a { color: #f0c56b; }
-            code, .mono { background: #24272b; border-radius: 6px; padding: 1px 5px; font-size: .86em; }
-            .muted { color: #9aa0a6; }
-            .num { text-align: right; font-variant-numeric: tabular-nums; }
-            .nowrap { white-space: nowrap; }
-            .top { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
-            .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-                     gap: 10px; margin-top: 18px; }
-            .card { background: #1d2024; border: 1px solid #2c3034; border-radius: 10px; padding: 12px 14px; }
-            .card b { display: block; font-size: 1.4rem; font-variant-numeric: tabular-nums; }
-            .card span { color: #9aa0a6; font-size: .8rem; }
-            table { border-collapse: collapse; width: 100%; }
-            .scroll { overflow-x: auto; }
-            .scroll table { min-width: 700px; }
-            th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #2c3034;
-                     vertical-align: top; font-size: .9rem; }
-            th { font-weight: 600; color: #9aa0a6; font-size: .78rem; text-transform: uppercase;
-                 letter-spacing: .03em; }
-            tr:hover td { background: #1d2024; }
-            .tag { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: .75rem;
-                   border: 1px solid #3a3f45; color: #c9ced4; }
-            .tag.ok { border-color: #2e5c3a; color: #86d99a; }
-            .tag.bad { border-color: #5c2e2e; color: #e08c8c; }
-            .notice { background: #232b25; border: 1px solid #2e5c3a; border-radius: 8px;
-                      padding: 10px 14px; color: #a8e0b6; }
-            form.inline { display: inline; margin: 0; }
-            button { background: #2b2f34; color: #e8eaed; border: 1px solid #3a3f45;
-                     border-radius: 8px; padding: 6px 12px; font: inherit; font-size: .85rem;
-                     cursor: pointer; }
-            button:hover { background: #343941; }
-            button.danger { border-color: #5c2e2e; color: #e08c8c; }
-            button.primary { background: #3a2e14; border-color: #6b5320; color: #f5d79a; }
-            .create { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
-            .create input { background: #1d2024; border: 1px solid #3a3f45; color: #e8eaed;
-                            border-radius: 8px; padding: 7px 10px; font: inherit; min-width: 240px; }
-            .create select { background: #1d2024; border: 1px solid #3a3f45; color: #e8eaed;
-                             border-radius: 8px; padding: 7px 10px; font: inherit; }
-            .create.compact { margin-top: 0; gap: 6px; }
-            .create.compact input { min-width: 120px; padding: 5px 8px; font-size: .82rem; }
-            .create.compact button { padding: 5px 9px; font-size: .8rem; }
-            footer { margin-top: 40px; color: #9aa0a6; font-size: .82rem; }
-          </style>
+          <style>${atenaStyle()}</style>
         </head>
         <body>
-          <main>
-            <div class="top">
-              <div>
-                <h1>Atena Hub · Admin</h1>
-                <span class="muted">versão ${BuildInfo.VERSION} · monitor de sincronização</span>
+          <a class="skip" href="#conteudo">Pular para o conteúdo</a>
+
+          <header class="topbar">
+            <div class="wrap topbar-inner">
+              <a class="brand" href="/" aria-label="Atena Hub, início">
+                ${brandMark()}
+                <span class="brand-text">
+                  <strong>Atena Hub</strong>
+                  <span>painel do administrador</span>
+                </span>
+              </a>
+              <div class="topbar-title">
+                <span class="chip hide-xxs">v${escapeHtml(BuildInfo.VERSION)}</span>
+                <span class="chip hide-xs">dados de ${escapeHtml(renderedAt())}</span>
               </div>
-              <div class="muted">
-                <a href="/">início</a> · <a href="/admin/logout">sair</a>
+              <div class="header-actions">
+                <a class="btn btn-text btn-sm hide-sm" href="/">Início</a>
+                <a class="btn btn-tonal btn-sm" href="/admin" title="Recarrega os números">Atualizar</a>
+                <a class="btn btn-ghost btn-sm" href="/admin/logout">Sair</a>
               </div>
             </div>
+          </header>
 
+          <nav class="section-nav" aria-label="Seções do painel">
+            <ul>
+              <li><a href="#visao">Visão geral</a></li>
+              <li><a href="#contas">Contas</a></li>
+              <li><a href="#dispositivos">Dispositivos</a></li>
+              <li><a href="#atividade">Atividade</a></li>
+              <li><a href="#streams">Streams</a></li>
+              <li><a href="#armazenamento">Armazenamento</a></li>
+              <li><a href="#tokens">Tokens</a></li>
+            </ul>
+          </nav>
+
+          <main id="conteudo" class="wrap admin-main">
             $noticeHtml
 
-            <div class="cards">
-              <div class="card"><b>${data.users.size}</b><span>contas</span></div>
-              <div class="card"><b>${data.appStreams.count { !it.deleted }}</b><span>streams de app</span></div>
-              <div class="card"><b>${data.devices.size}</b><span>dispositivos</span></div>
-              <div class="card"><b>${data.notes}</b><span>notas</span></div>
-              <div class="card"><b>${data.events}</b><span>eventos</span></div>
-              <div class="card"><b>${data.categories}</b><span>categorias</span></div>
-              <div class="card"><b>${data.trashed}</b><span>na lixeira</span></div>
-              <div class="card"><b>${data.records}</b><span>registros do store</span></div>
-              <div class="card"><b>${data.blobs}</b><span>arquivos · ${formatBytes(data.blobBytes)}</span></div>
-            </div>
+            <section class="panel" id="visao">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Visão geral</h2>
+                  <p class="panel-sub">Totais deste servidor. Os números são de
+                  quando a página carregou; <strong>Atualizar</strong> recarrega.
+                  Nenhum dado sai daqui.</p>
+                </div>
+                $signupChip
+              </div>
+              <div class="panel-body">
+                <p class="group-label">Sincronização</p>
+                <div class="kpi-grid">
+                  <div class="kpi accent">
+                    <span class="kpi-label">Contas</span>
+                    <strong class="kpi-value">${data.users.size}</strong>
+                    <span class="kpi-hint">${data.users.count { it.disabled }} desativada(s)</span>
+                  </div>
+                  <div class="kpi">
+                    <span class="kpi-label">Dispositivos</span>
+                    <strong class="kpi-value">${data.devices.size}</strong>
+                    <span class="kpi-hint">que já sincronizaram</span>
+                  </div>
+                  <div class="kpi">
+                    <span class="kpi-label">Streams de app</span>
+                    <strong class="kpi-value">$activeStreams</strong>
+                    <span class="kpi-hint">${data.appStreams.size - activeStreams} removido(s)</span>
+                  </div>
+                </div>
 
-            <h2>Contas</h2>
-            <p class="muted">Cadastro: <strong>${escapeHtml(config.signup)}</strong>
-            ${if (config.signup == Config.SIGNUP_PUBLIC) {
-                "(qualquer pessoa pode criar conta em <code>/api/v1/auth/register</code>)"
-            } else {
-                "(só o administrador cria contas; mude com <code>ATENA_SIGNUP=public</code>)"
-            }}</p>
-            <div class="scroll">
-            <table>
-              <tr>
-                <th>Usuário</th><th>Estado</th><th>Criada</th>
-                <th class="num">Streams</th><th class="num">Tokens</th>
-                <th></th><th>Senha</th>
-              </tr>
-              $userRows
-            </table>
-            </div>
-            <form method="post" action="/admin/users" class="create">
-              <input type="text" name="username" maxlength="32" placeholder="usuário" required>
-              <input type="password" name="password" minlength="${config.passwordMin}"
-                     placeholder="senha (mín. ${config.passwordMin})" autocomplete="new-password" required>
-              <button type="submit" class="primary">Criar conta</button>
-            </form>
+                <p class="group-label">Conteúdo</p>
+                <div class="kpi-grid">
+                  <div class="kpi">
+                    <span class="kpi-label">Notas</span>
+                    <strong class="kpi-value">${data.notes}</strong>
+                    <span class="kpi-hint">${data.trashed} na lixeira</span>
+                  </div>
+                  <div class="kpi">
+                    <span class="kpi-label">Eventos</span>
+                    <strong class="kpi-value">${data.events}</strong>
+                    <span class="kpi-hint">${data.categories} categorias</span>
+                  </div>
+                </div>
 
-            <h2>Dispositivos</h2>
-            <div class="scroll">
-            <table>
-              <tr>
-                <th>Dispositivo</th><th>IP</th><th>Último sync</th><th>Stream</th>
-                <th class="num">Enviou</th><th class="num">Baixou</th><th class="num">Volume</th>
-                <th>Token</th><th class="num">Rodadas</th>
-              </tr>
-              $deviceRows
-            </table>
-            </div>
+                <p class="group-label">Armazenamento universal</p>
+                <div class="kpi-grid">
+                  <div class="kpi">
+                    <span class="kpi-label">Registros</span>
+                    <strong class="kpi-value">${data.records}</strong>
+                    <span class="kpi-hint">documentos no store</span>
+                  </div>
+                  <div class="kpi">
+                    <span class="kpi-label">Arquivos</span>
+                    <strong class="kpi-value">${data.blobs}</strong>
+                    <span class="kpi-hint">${formatBytes(data.blobBytes)} em blobs</span>
+                  </div>
+                  <div class="kpi">
+                    <span class="kpi-label">Tokens ativos</span>
+                    <strong class="kpi-value">${activeTokens + activeUserTokens}</strong>
+                    <span class="kpi-hint">$activeTokens de cliente · $activeUserTokens de conta</span>
+                  </div>
+                </div>
+              </div>
+            </section>
 
-            <h2>Últimas sincronizações</h2>
-            <div class="scroll">
-            <table>
-              <tr>
-                <th>Quando</th><th>Dispositivo</th><th>Stream</th>
-                <th class="num">Enviou</th><th class="num">Baixou</th>
-                <th class="num">Recebeu</th><th class="num">Devolveu</th>
-                <th>IP</th><th>Token</th>
-              </tr>
-              $activityRows
-            </table>
-            </div>
+            <section class="panel" id="contas">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Contas</h2>
+                  <p class="panel-sub">Quem tem conta aqui. Cada aparelho usa um token
+                  da própria conta; revogar um não derruba os outros.</p>
+                </div>
+                $signupChip
+              </div>
+              <div class="panel-body">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Usuário</th><th>Estado</th><th>Criada</th>
+                        <th class="num">Streams</th><th class="num">Tokens</th>
+                        <th></th><th>Senha</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      $userRows
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              <div class="panel-foot">
+                <p class="panel-sub">
+                  ${if (config.signup == Config.SIGNUP_PUBLIC) {
+                      "Cadastro aberto: qualquer pessoa cria a própria conta em /signup."
+                  } else {
+                      "Cadastro controlado: só aqui se cria conta. Para abrir, use ATENA_SIGNUP=public."
+                  }}
+                </p>
+                <form method="post" action="/admin/users" class="create">
+                  <div class="field">
+                    <label for="new-username">Usuário</label>
+                    <input id="new-username" type="text" name="username" maxlength="32"
+                           placeholder="ex.: maria" autocomplete="off" required>
+                  </div>
+                  <div class="field">
+                    <label for="new-password">Senha (mín. ${config.passwordMin})</label>
+                    <input id="new-password" type="password" name="password"
+                           minlength="${config.passwordMin}" placeholder="senha inicial"
+                           autocomplete="new-password" required>
+                  </div>
+                  <button type="submit" class="primary">Criar conta</button>
+                </form>
+              </div>
+            </section>
 
-            <h2>Streams de app (Atena Protocol v1)</h2>
-            <p class="muted">Um snapshot opaco por <code>app_id</code> + <code>atena_id</code>.
-            O hub não interpreta o conteúdo; o formato é definido pelo app no
-            <code>contract</code>.</p>
-            <div class="scroll">
-            <table>
-              <tr>
-                <th>app_id</th><th>atena_id</th><th>contract</th>
-                <th class="num">Revisão</th><th class="num">Tamanho</th>
-                <th>Atualizado</th><th>Estado</th>
-              </tr>
-              $appStreamRows
-            </table>
-            </div>
+            <section class="panel" id="dispositivos">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Dispositivos</h2>
+                  <p class="panel-sub">Cada aparelho que já chamou o servidor, com o
+                  último sync, o volume e o token que usou.</p>
+                </div>
+                <span class="chip">${data.devices.size} no total</span>
+              </div>
+              <div class="panel-body">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Dispositivo</th><th>IP</th><th>Último sync</th><th>Stream</th>
+                        <th class="num">Enviou</th><th class="num">Baixou</th><th class="num">Volume</th>
+                        <th>Token</th><th class="num">Rodadas</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      $deviceRows
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
 
-            <h2>Armazenamento universal</h2>
-            <p class="muted">Coleções que algum app já criou. Um app novo só escolhe um
-            namespace e uma coleção — não precisa de endpoint novo no servidor.</p>
-            <div class="scroll">
-            <table>
-              <tr>
-                <th>Namespace</th><th>Coleção</th><th class="num">Registros</th>
-                <th class="num">Removidos</th><th class="num">Volume</th>
-                <th class="num">Cursor</th><th>Última escrita</th>
-              </tr>
-              $streamRows
-            </table>
-            </div>
+            <section class="panel" id="atividade">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Atividade recente</h2>
+                  <p class="panel-sub">As últimas rodadas de sincronização, mais nova
+                  primeiro. É o que mostra se um aparelho está vivo.</p>
+                </div>
+              </div>
+              <div class="panel-body">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Quando</th><th>Dispositivo</th><th>Stream</th>
+                        <th class="num">Enviou</th><th class="num">Baixou</th>
+                        <th class="num">Recebeu</th><th class="num">Devolveu</th>
+                        <th>IP</th><th>Token</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      $activityRows
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
 
-            <h2>Tokens</h2>
-            <p class="muted">Cada app usa um token. O token completo só aparece uma vez,
-            no momento em que é criado; se perder, revogue e crie outro.</p>
-            <div class="scroll">
-            <table>
-              <tr><th>Rótulo</th><th>Token</th><th>Escopo</th><th>Criado</th><th>Estado</th><th></th></tr>
-              $tokenRows
-            </table>
-            </div>
+            <section class="panel" id="streams">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Streams de app</h2>
+                  <p class="panel-sub">Atena Protocol v1: um snapshot opaco por
+                  <code>app_id</code> + <code>atena_id</code>. O hub não interpreta o
+                  conteúdo; o formato é do app, declarado em <code>contract</code>.</p>
+                </div>
+                <span class="chip">$activeStreams ativo(s)</span>
+              </div>
+              <div class="panel-body">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>app_id</th><th>atena_id</th><th>contract</th>
+                        <th class="num">Revisão</th><th class="num">Tamanho</th>
+                        <th>Atualizado</th><th>Estado</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      $appStreamRows
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
 
-            <h2>Tokens de conta</h2>
-            <p class="muted">Um token por aparelho. O valor completo aparece só na criação;
-            o servidor guarda apenas o hash.</p>
-            <div class="scroll">
-            <table>
-              <tr>
-                <th>Conta</th><th>Rótulo</th><th>Token</th><th>Criado</th>
-                <th>Último uso</th><th>Estado</th><th></th>
-              </tr>
-              $userTokenRows
-            </table>
-            </div>
-            <form method="post" action="/admin/user-tokens" class="create">
-              <select name="userId" required>$userOptions</select>
-              <input type="text" name="label" maxlength="64" placeholder="ex.: celular" required>
-              <button type="submit" class="primary">Criar token de conta</button>
-            </form>
+            <section class="panel" id="armazenamento">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Armazenamento universal</h2>
+                  <p class="panel-sub">Coleções que algum app já criou. Um app novo só
+                  escolhe um namespace e uma coleção — não precisa de endpoint novo
+                  no servidor.</p>
+                </div>
+                <span class="chip">${data.streams.size} coleção(ões)</span>
+              </div>
+              <div class="panel-body">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Namespace</th><th>Coleção</th><th class="num">Registros</th>
+                        <th class="num">Removidos</th><th class="num">Volume</th>
+                        <th class="num">Cursor</th><th>Última escrita</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      $streamRows
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
 
-            <h2>Novo token</h2>
-            <form method="post" action="/admin/tokens" class="create">
-              <input type="text" name="label" maxlength="64" placeholder="ex.: celular do João" required>
-              <input type="text" name="scope" maxlength="256" placeholder="namespaces, ex.: midia,tarefas (vazio = todos)">
-              <button type="submit" class="primary">Criar token</button>
-            </form>
+            <section class="panel" id="tokens">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Tokens</h2>
+                  <p class="panel-sub">Um token por aparelho. O valor completo aparece
+                  uma única vez, na criação; o servidor guarda apenas o hash. Se
+                  perder, revogue e crie outro.</p>
+                </div>
+                <span class="chip">${activeTokens + activeUserTokens} ativo(s)</span>
+              </div>
 
-            <footer>
-              Login definido por <code>ADMIN_USER</code> e <code>ADMIN_PASSWORD</code> no
-              ambiente do servidor · apps apontam para
-              <code>${escapeHtml(config.publicUrl ?: "http://<esta-máquina>:${config.port}")}</code>.
-              Se estiver acessando por HTTP puro, use HTTPS (ou um túnel) para não
-              mandar a senha em claro.
-            </footer>
+              <div class="panel-body">
+                <p class="group-label">Tokens de conta (Protocolo v1)</p>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Conta</th><th>Rótulo</th><th>Token</th><th>Criado</th>
+                        <th>Último uso</th><th>Estado</th><th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      $userTokenRows
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="panel-foot">
+                <form method="post" action="/admin/user-tokens" class="create">
+                  <div class="field">
+                    <label for="token-user">Conta</label>
+                    <select id="token-user" name="userId" required>$userOptions</select>
+                  </div>
+                  <div class="field">
+                    <label for="token-label">Rótulo</label>
+                    <input id="token-label" type="text" name="label" maxlength="64"
+                           placeholder="ex.: celular" required>
+                  </div>
+                  <button type="submit" class="primary">Criar token de conta</button>
+                </form>
+              </div>
+
+              <div class="panel-body panel-divider">
+                <p class="group-label">Tokens de cliente (legado)</p>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Rótulo</th><th>Token</th><th>Escopo</th><th>Criado</th>
+                        <th>Estado</th><th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      $tokenRows
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="panel-foot">
+                <form method="post" action="/admin/tokens" class="create">
+                  <div class="field">
+                    <label for="client-label">Rótulo</label>
+                    <input id="client-label" type="text" name="label" maxlength="64"
+                           placeholder="ex.: celular do João" required>
+                  </div>
+                  <div class="field">
+                    <label for="client-scope">Escopo (vazio = todos)</label>
+                    <input id="client-scope" type="text" name="scope" maxlength="256"
+                           placeholder="namespaces, ex.: midia,tarefas">
+                  </div>
+                  <button type="submit" class="primary">Criar token de cliente</button>
+                </form>
+              </div>
+            </section>
           </main>
+
+          <footer class="site-footer">
+            <div class="wrap footer-inner">
+              <div class="footer-brand">
+                ${brandMark()}
+                <div>
+                  <strong>Atena Hub v${escapeHtml(BuildInfo.VERSION)}</strong>
+                  <span>GPL-3.0 · Open Apps Labs</span>
+                </div>
+              </div>
+              <ul class="footer-links">
+                <li><a href="/">Início</a></li>
+                <li><a href="/health">Status</a></li>
+                <li><a href="/admin/logout">Sair</a></li>
+              </ul>
+            </div>
+          </footer>
         </body>
         </html>
     """.trimIndent()
 }
+
+// ---------------------------------------------------------------------------
+// Created token pages
+// ---------------------------------------------------------------------------
 
 /** After creating: the only moment the secret exists on screen. */
-private fun renderCreatedToken(created: TokenDto): String {
-    val secret = created.secret.orEmpty()
-    return """
-        <!doctype html>
-        <html lang="pt-BR">
-        <head>
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1">
-          <title>Atena Hub · Token criado</title>
-          <style>
-            body { font-family: system-ui, sans-serif; margin: 0; padding: 32px 24px;
-                   background: #17191c; color: #e8eaed; }
-            main { max-width: 720px; margin: 0 auto; }
-            a { color: #f0c56b; }
-            .muted { color: #9aa0a6; }
-            .secret { background: #1d2024; border: 1px solid #5c4a22; border-radius: 10px;
-                      padding: 16px; font-family: ui-monospace, monospace; font-size: 1rem;
-                      word-break: break-all; user-select: all; }
-            .warn { background: #262515; border: 1px solid #5c5420; border-radius: 8px;
-                    padding: 10px 14px; color: #d8d24a; }
-          </style>
-        </head>
-        <body>
-          <main>
-            <h1>Token criado</h1>
-            <p>Rótulo: <strong>${escapeHtml(created.label)}</strong></p>
-            <p class="muted">Escopo: <strong>${escapeHtml(created.scope.ifBlank { "todos os namespaces" })}</strong></p>
-            <p class="muted">Cole este valor em <em>Configurações → Sync</em> no app:</p>
-            <p class="secret">${escapeHtml(secret)}</p>
-            <p class="warn">Ele não será mostrado de novo. Se perder, revogue este e crie outro.</p>
-            <p><a href="/admin">Voltar ao painel</a></p>
-          </main>
-        </body>
-        </html>
-    """.trimIndent()
-}
+private fun renderCreatedToken(created: TokenDto): String = tokenPage(
+    title = "Token de cliente criado",
+    details = """Rótulo: <strong>${escapeHtml(created.label.ifBlank { "sem rótulo" })}</strong> ·
+        escopo: <strong>${escapeHtml(created.scope.ifBlank { "todos os namespaces" })}</strong>""",
+    secret = created.secret.orEmpty()
+)
 
 /** After creating: the only moment the secret exists on screen. */
-private fun renderCreatedUserToken(created: UserTokenDto): String {
-    val secret = created.secret.orEmpty()
-    return """
-        <!doctype html>
-        <html lang="pt-BR">
-        <head>
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1">
-          <title>Atena Hub · Token criado</title>
-          <style>
-            body { font-family: system-ui, sans-serif; margin: 0; padding: 32px 24px;
-                   background: #17191c; color: #e8eaed; }
-            main { max-width: 720px; margin: 0 auto; }
-            a { color: #f0c56b; }
-            .muted { color: #9aa0a6; }
-            .secret { background: #1d2024; border: 1px solid #5c4a22; border-radius: 10px;
-                      padding: 16px; font-family: ui-monospace, monospace; font-size: 1rem;
-                      word-break: break-all; user-select: all; }
-            .warn { background: #262515; border: 1px solid #5c5420; border-radius: 8px;
-                    padding: 10px 14px; color: #d8d24a; }
-          </style>
-        </head>
-        <body>
-          <main>
-            <h1>Token criado</h1>
-            <p>Conta: <strong>${escapeHtml(created.username)}</strong> ·
-               Rótulo: <strong>${escapeHtml(created.label)}</strong></p>
-            <p class="muted">Cole no app em <em>Configurações → Sync</em>, junto com a URL do hub:</p>
-            <p class="secret">${escapeHtml(secret)}</p>
-            <p class="warn">Ele não será mostrado de novo. Se perder, revogue este e crie outro.</p>
-            <p><a href="/admin">Voltar ao painel</a></p>
-          </main>
-        </body>
-        </html>
-    """.trimIndent()
-}
+private fun renderCreatedUserToken(created: UserTokenDto): String = tokenPage(
+    title = "Token de conta criado",
+    details = """Conta: <strong>${escapeHtml(created.username)}</strong> ·
+        rótulo: <strong>${escapeHtml(created.label.ifBlank { "sem rótulo" })}</strong>""",
+    secret = created.secret.orEmpty()
+)
+
+/**
+ * The secret is shown once, on a page that exists only for that: it is large,
+ * selectable and never cached.
+ */
+private fun tokenPage(title: String, details: String, secret: String): String = """
+    <!doctype html>
+    <html lang="pt-BR">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <meta name="color-scheme" content="dark">
+      <meta name="robots" content="noindex">
+      ${faviconLink()}
+      <title>$title · Atena Hub</title>
+      <style>${atenaStyle()}</style>
+    </head>
+    <body>
+      <header class="topbar">
+        <div class="wrap topbar-inner">
+          <a class="brand" href="/" aria-label="Atena Hub, início">
+            ${brandMark()}
+            <span class="brand-text">
+              <strong>Atena Hub</strong>
+              <span>painel do administrador</span>
+            </span>
+          </a>
+          <div class="header-actions">
+            <a class="btn btn-text btn-sm" href="/admin">Voltar ao painel</a>
+          </div>
+        </div>
+      </header>
+
+      <main class="wrap narrow">
+        <h1 class="page-title">$title</h1>
+        <p class="lead">$details</p>
+        <div class="secret" role="group" aria-label="Token de acesso">
+          <code>${escapeHtml(secret)}</code>
+        </div>
+        <p class="warn"><strong>Copie agora.</strong> O servidor guarda só o hash, então
+        este valor não aparece de novo. Se perder, revogue este token e crie outro.</p>
+        <p class="muted small">No app: <em>Configurações → Sync</em>. Um token por
+        aparelho — assim revogar um não desliga os outros.</p>
+        <p><a class="btn btn-ghost" href="/admin">Voltar ao painel</a></p>
+      </main>
+
+      <footer class="site-footer">
+        <div class="wrap footer-inner">
+          <span class="muted small">Atena Hub v${escapeHtml(BuildInfo.VERSION)} · GPL-3.0</span>
+          <ul class="footer-links">
+            <li><a href="/">Início</a></li>
+            <li><a href="/health">Status</a></li>
+          </ul>
+        </div>
+      </footer>
+    </body>
+    </html>
+""".trimIndent()
+
+private fun messagePage(title: String, message: String): String = """
+    <!doctype html>
+    <html lang="pt-BR">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <meta name="color-scheme" content="dark">
+      <meta name="robots" content="noindex">
+      ${faviconLink()}
+      <title>$title · Atena Hub</title>
+      <style>${atenaStyle()}</style>
+    </head>
+    <body>
+      <main class="wrap narrow">
+        <h1 class="page-title">$title</h1>
+        <p class="form-error">${escapeHtml(message)}</p>
+        <p><a class="btn btn-ghost" href="/admin">Voltar ao painel</a></p>
+      </main>
+    </body>
+    </html>
+""".trimIndent()
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
 
 private suspend fun crossSite(call: ApplicationCall): Boolean {
     if (call.request.header("Sec-Fetch-Site") == "cross-site") {
@@ -789,27 +1247,19 @@ private suspend fun badId(call: ApplicationCall) {
     call.respond(HttpStatusCode.BadRequest, ErrorResponse("invalid id"))
 }
 
-private fun messagePage(title: String, message: String): String = """
-    <!doctype html>
-    <html lang="pt-BR">
-    <head><meta charset="utf-8"><title>Atena Hub</title></head>
-    <body style="font-family: system-ui, sans-serif; padding: 40px; background: #17191c; color: #e8eaed;">
-      <h1>$title</h1>
-      <p>${escapeHtml(message)}</p>
-      <p><a href="/admin" style="color:#f0c56b">voltar</a></p>
-    </body>
-    </html>
-""".trimIndent()
-
 /** The stream sizes are labelled the same way everywhere on the page. */
 private fun streamBadge(stream: String): String = when {
     stream == "notes" -> """<span class="tag">notas</span>"""
     stream == "agenda" -> """<span class="tag">agenda</span>"""
     stream == "agenda-timers" -> """<span class="tag">agenda-timers</span>"""
     stream.startsWith("store:") ->
-        """<span class="tag">store</span> <span class="muted mono">${escapeHtml(stream.removePrefix("store:"))}</span>"""
+        """<span class="tag">store</span> <span class="mono">${escapeHtml(stream.removePrefix("store:"))}</span>"""
     else -> """<span class="muted">—</span>"""
 }
+
+/** When this page was rendered; the panel no longer reloads itself. */
+private fun renderedAt(): String = java.time.LocalTime.now()
+    .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"))
 
 private fun formatTime(epoch: Long): String {
     if (epoch <= 0) return "—"

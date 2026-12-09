@@ -201,7 +201,7 @@ docker compose exec atena-hub sh -c 'cat /data/atena-hub.db' > atena-hub-backup.
 
 ## Administração (`/admin`)
 
-Uma página só, HTML do servidor, sem JavaScript e sem cadastro. O login vem de
+HTML do servidor, sem JavaScript e sem cadastro no banco. O login vem de
 `ADMIN_USER` e `ADMIN_PASSWORD`; se qualquer um dos dois faltar, `/admin`
 responde **404** (não existe tela com senha vazia).
 
@@ -209,11 +209,27 @@ responde **404** (não existe tela com senha vazia).
 ADMIN_USER=admin ADMIN_PASSWORD=uma-senha-boa docker compose up -d
 ```
 
+Duas formas de entrar, com a mesma credencial:
+
+| Forma | Para quem | Como funciona |
+| --- | --- | --- |
+| `GET /admin/login` | navegador | formulário que grava um cookie assinado (HMAC-SHA256), `HttpOnly`, `SameSite=Strict`, 12 h, `Secure` quando o acesso é https |
+| HTTP Basic | `curl`, scripts, atalhos antigos | `curl -u admin:senha https://servidor/admin` |
+
+- Trocar `ADMIN_USER` ou `ADMIN_PASSWORD` invalida as sessões abertas: a chave do
+  cookie é derivada das duas.
+- A senha nunca fica no banco do hub; ela só existe no ambiente do servidor.
+  Perdeu? Defina novos valores e rode `docker compose up -d` de novo.
+- Login limitado a 8 tentativas/min por IP; `Secure` só é marcado quando o
+  servidor realmente vê https (`X-Forwarded-Proto` do proxy).
+- A página não se recarrega sozinha (isso puxava a rolagem para o topo). O botão
+  **Atualizar** recarrega e o topo mostra a hora dos dados.
+
 O que a página mostra:
 
 | Bloco | Conteúdo |
 | --- | --- |
-| Cartões | dispositivos, notas, eventos, categorias, lixeira, registros do store e arquivos |
+| Visão geral | cartões agrupados: sincronização (contas, dispositivos, streams), conteúdo (notas, eventos) e armazenamento (registros, arquivos, tokens ativos) |
 | Dispositivos | nome, id, IP, último sync (relativo e absoluto), último stream, itens enviados/baixados, volume em KB/MB, token usado, nº de rodadas |
 | Últimas sincronizações | uma linha por sync: quando, aparelho, stream (`notas`/`agenda`/`agenda-timers`/`store:namespace/coleção`), itens enviados/baixados, bytes recebidos/devolvidos, IP e token |
 | Armazenamento universal | cada namespace/coleção que algum app criou: registros, removidos, volume, cursor e última escrita |
@@ -502,7 +518,9 @@ Todas as rotas `/api/*` exigem `Authorization: Bearer <token>` (ou
 | `DELETE` | `/api/v1/blobs/{ns}/{nome}` | Remove um arquivo |
 | `GET` | `/api/v1/blobs?namespace={ns}` | Lista metadados dos arquivos |
 | `GET` | `/` | Página inicial: o que o hub é, ferramentas, como conectar e botões de cadastro/`/admin` |
-| `GET` | `/admin` | Painel de acompanhamento (Basic auth de `ADMIN_USER`) |
+| `GET` | `/admin` | Painel de acompanhamento (cookie de sessão ou Basic auth de `ADMIN_USER`) |
+| `GET`/`POST` | `/admin/login` | Formulário de entrada do painel; grava o cookie de sessão |
+| `GET`/`POST` | `/admin/logout` | Encerra a sessão (cookie) ou pede as credenciais de novo (Basic) |
 | `POST` | `/admin/tokens` | Cria um token (`label`, `scope`) e mostra o valor uma vez |
 | `POST` | `/admin/tokens/{id}/revoke` | Revoga um token na hora |
 | `POST` | `/admin/users` | Cria uma conta (`username`, `password`, `role`) |
