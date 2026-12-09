@@ -901,6 +901,10 @@ private fun pageStyle(): String = """
       .btn { padding: 10px 16px; }
       .section { padding: 44px 0; }
     }
+    /* On a narrow phone only one header action fits; the rest is in the hero. */
+    @media (max-width: 560px) {
+      .header-actions .btn-ghost { display: none; }
+    }
     @media (prefers-reduced-motion: reduce) {
       html { scroll-behavior: auto; }
       .btn { transition: none; }
