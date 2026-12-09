@@ -16,7 +16,6 @@
 
 package com.openappslabs.hub
 
-import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
@@ -33,7 +32,6 @@ import io.ktor.server.request.contentLength
 import io.ktor.server.request.path
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
-import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
@@ -154,9 +152,8 @@ internal fun Application.hubModule(
             )
         }
 
-        get("/") {
-            call.respondText(indexPage(config, database), ContentType.Text.Html)
-        }
+        // The landing page and the public signup form (Home.kt).
+        homeRoutes(config, database)
 
         // The admin screen is HTML and lives outside /api: it authenticates
         // with ADMIN_USER/ADMIN_PASSWORD, not with a client token.
@@ -261,97 +258,6 @@ internal fun Application.hubModule(
             storeApi(config, database, storeService, blobs)
         }
     }
-}
-
-private class HubTotals(val notes: Int, val cursor: String, val devices: Int)
-
-private fun indexPage(config: Config, database: Database): String {
-    val stats = runCatching {
-        database.read { connection ->
-            HubTotals(
-                notes = connection.query("SELECT COUNT(*) FROM notes") { it.getInt(1) } ?: 0,
-                cursor = connection.query(
-                    "SELECT value FROM meta WHERE key = ?", Database.KEY_SEQ
-                ) { it.getString(1) } ?: "0",
-                devices = database.devices(connection).size
-            )
-        }
-    }.getOrElse { HubTotals(0, "0", 0) }
-
-    val toolRows = Tools.all.joinToString("") { tool ->
-        "<tr><td><code>${escapeHtml(tool.id)}</code></td><td>${escapeHtml(tool.name)}</td>" +
-            "<td class=\"muted\">${escapeHtml(tool.description)}</td></tr>"
-    }
-
-    // The device list (names and addresses) is not public: it lives behind the
-    // admin login, so this page only shows anonymous totals.
-    val adminHtml = if (config.adminEnabled) {
-        """<h2>Administração</h2>
-        <p>Quem está sincronizando, o que cada dispositivo enviou e baixou, e os
-        tokens dos clientes ficam em <a href="/admin">/admin</a> (com login).</p>"""
-    } else {
-        """<h2>Administração</h2>
-        <p class="muted">Defina <code>ADMIN_USER</code> e <code>ADMIN_PASSWORD</code>
-        para habilitar a tela de acompanhamento em <code>/admin</code>.</p>"""
-    }
-
-    return """
-        <!doctype html>
-        <html lang="pt-BR">
-        <head>
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1">
-          <title>Atena Hub</title>
-          <style>
-            body { font-family: system-ui, sans-serif; margin: 0; padding: 32px;
-                   background: #17191c; color: #e8eaed; }
-            main { max-width: 760px; margin: 0 auto; }
-            code, pre { background: #24272b; border-radius: 6px; padding: 2px 6px; }
-            pre { padding: 14px; overflow-x: auto; }
-            h1 { font-size: 1.4rem; }
-            a { color: #f0c56b; }
-            table { border-collapse: collapse; width: 100%; }
-            th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #2c3034; }
-            th { font-weight: 600; color: #9aa0a6; }
-            .muted { color: #9aa0a6; }
-          </style>
-        </head>
-        <body>
-          <main>
-            <h1>Atena Hub ${BuildInfo.VERSION}</h1>
-            <p class="muted">Servidor de ferramentas e de sincronização universal
-            (Atena Protocol v1). Hoje o dono das notas é o Jotter.</p>
-            <p>Notas armazenadas: <strong>${stats.notes}</strong> · cursor:
-            <strong>${stats.cursor}</strong> · dispositivos:
-            <strong>${stats.devices}</strong></p>
-
-            <h2>Streams universais</h2>
-            <p>Qualquer app sincroniza um snapshot próprio em
-            <code>/api/v1/apps/{app_id}/{atena_id}</code>, autenticando com um token
-            de conta. O contrato completo está em <code>PROTOCOL.md</code>.</p>
-            <pre>POST /api/v1/auth/login      {"username":"...","password":"..."}
-GET  /api/v1/apps/{app_id}/{atena_id}
-POST /api/v1/apps/{app_id}/{atena_id}</pre>
-
-            <h2>Ferramentas</h2>
-            <table>
-              <tr><th>ID</th><th>Nome</th><th>Descrição</th></tr>
-              $toolRows
-            </table>
-
-            $adminHtml
-
-            <h2>Conectar um aplicativo</h2>
-            <p>No app, abra <em>Configurações → Sync</em> e informe:</p>
-            <pre>Server URL: ${config.publicUrl ?: "http://<esta-máquina>:${config.port}"}
-Token:      (impresso no log na inicialização)</pre>
-            <p>O token fica gravado no banco do hub, então ele não muda a cada restart.
-            Para fixá-lo, use <code>ATENA_TOKEN</code>. Tokens extras, um por cliente,
-            são criados em <code>/admin</code>.</p>
-          </main>
-        </body>
-        </html>
-    """.trimIndent()
 }
 
 /** Names and addresses are user input, so they must not break the pages. */

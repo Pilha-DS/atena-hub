@@ -31,9 +31,11 @@ import org.slf4j.LoggerFactory
 
 private val log = LoggerFactory.getLogger("AtenaHubAuth")
 
-/** One throttle for login and one for signup, shared by every request. */
+/** One throttle for login and one for signup, shared by every request.
+ *  `internal` so the HTML signup form (`Home.kt`) uses the same bucket as the
+ *  JSON endpoint: switching pages must not reset the counter. */
 private val loginLimiter = RateLimiter(maxAttempts = 8)
-private val signupLimiter = RateLimiter(maxAttempts = 5)
+internal val signupLimiter = RateLimiter(maxAttempts = 5)
 
 /**
  * Accounts for the universal streams (Atena Protocol v1).

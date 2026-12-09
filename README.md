@@ -125,11 +125,14 @@ universal usa `/api/v1/auth/*` e `/api/v1/apps/*`; a especificação canônica
 | `POST /api/v1/auth/register` | cadastro aberto **só** com `ATENA_SIGNUP=public`; senão 403 |
 | `POST /api/v1/auth/logout` | revoga o token da requisição |
 | `GET /api/v1/me` | conta do token + resumo dos streams |
+| `GET` / `POST /signup` | o mesmo cadastro em HTML, para quem abre o servidor no navegador (403 quando `controlled`) |
 
 - No primeiro boot o hub cria o usuário `owner` e vincula o token master a ele.
   Os apps antigos continuam funcionando: o mesmo Bearer agora resolve um
   `user_id`.
 - `controlled` (padrão) = só o `/admin` cria contas; `public` = cadastro aberto.
+  Com `public`, o botão **Criar conta** da página inicial leva ao formulário em
+  `/signup`, que usa o mesmo limite do `POST /api/v1/auth/register`.
 - Senha com PBKDF2-HMAC-SHA256 (600.000 iterações, sal por conta); o token tem
   256 bits e o banco guarda só o SHA-256 dele. O segredo aparece uma vez.
 - Login limitado a 8 tentativas/min por IP+usuário e cadastro a 5/min por IP
@@ -498,6 +501,7 @@ Todas as rotas `/api/*` exigem `Authorization: Bearer <token>` (ou
 | `HEAD` | `/api/v1/blobs/{ns}/{nome}` | Metadados de um arquivo |
 | `DELETE` | `/api/v1/blobs/{ns}/{nome}` | Remove um arquivo |
 | `GET` | `/api/v1/blobs?namespace={ns}` | Lista metadados dos arquivos |
+| `GET` | `/` | Página inicial: o que o hub é, ferramentas, como conectar e botões de cadastro/`/admin` |
 | `GET` | `/admin` | Painel de acompanhamento (Basic auth de `ADMIN_USER`) |
 | `POST` | `/admin/tokens` | Cria um token (`label`, `scope`) e mostra o valor uma vez |
 | `POST` | `/admin/tokens/{id}/revoke` | Revoga um token na hora |
