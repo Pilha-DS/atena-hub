@@ -101,9 +101,9 @@ ADMIN_USER=admin
 ADMIN_PASSWORD=uma-senha-boa
 ```
 
-e abra `http://SEU-SERVIDOR/admin`. A tela lista cada aparelho, de onde ele
-conectou, quando foi o último sync e quanto enviou/baixou — e é onde ficam os
-tokens. Sem essas duas variáveis a tela não existe (responde 404).
+e abra `http://SEU-SERVIDOR/admin`. O painel tem uma tela por assunto (visão
+geral, contas, dispositivos, atividade, streams, armazenamento e tokens) e é
+onde ficam os tokens. Sem essas duas variáveis a tela não existe (responde 404).
 
 > **Celular e Linux na mesma rede:** use o IP da máquina que roda o container
 > (`hostname -I`), não `localhost`. `localhost` no celular é o próprio celular.
@@ -122,17 +122,24 @@ universal usa `/api/v1/auth/*` e `/api/v1/apps/*`; a especificação canônica
 | --- | --- |
 | `GET /api/v1/auth/mode` | modo de cadastro (`controlled`/`public`) e senha mínima |
 | `POST /api/v1/auth/login` | `{username,password,label}` → token novo daquele aparelho |
-| `POST /api/v1/auth/register` | cadastro aberto **só** com `ATENA_SIGNUP=public`; senão 403 |
+| `POST /api/v1/auth/register` | cadastro aberto **só** enquanto o cadastro público estiver aberto (veja `/admin/cadastro`); senão 403 |
 | `POST /api/v1/auth/logout` | revoga o token da requisição |
 | `GET /api/v1/me` | conta do token + resumo dos streams |
-| `GET` / `POST /signup` | o mesmo cadastro em HTML, para quem abre o servidor no navegador (403 quando `controlled`) |
+| `GET` / `POST /signup` | o mesmo cadastro em HTML, para quem abre o servidor no navegador (403 com o cadastro fechado) |
+| `GET` / `POST /entrar` | login da conta no navegador; grava o cookie de sessão de `/conta` |
+| `GET /conta` (+ `/aparelhos`, `/tokens`, `/apps`) | a área do dono da conta: aparelhos presentes, tokens e snapshots |
+| `GET /sair` | encerra a sessão do navegador (o token do app continua válido) |
 
 - No primeiro boot o hub cria o usuário `owner` e vincula o token master a ele.
   Os apps antigos continuam funcionando: o mesmo Bearer agora resolve um
   `user_id`.
-- `controlled` (padrão) = só o `/admin` cria contas; `public` = cadastro aberto.
-  Com `public`, o botão **Criar conta** da página inicial leva ao formulário em
-  `/signup`, que usa o mesmo limite do `POST /api/v1/auth/register`.
+- O cadastro público é uma **chave liga/desliga em runtime**, em
+  `/admin/cadastro`: o operador abre e fecha na hora, sem reiniciar nada. Aberto,
+  o botão **Criar conta** aparece na página inicial e leva a `/signup` (mesmo
+  limite do `POST /api/v1/auth/register`); fechado, só o `/admin` cria contas.
+  A decisão fica gravada no banco (`meta.signup_mode`). `ATENA_SIGNUP` define
+  apenas o valor do **primeiro boot** — depois disso, reiniciar o container não
+  reabre nem fecha o cadastro.
 - Senha com PBKDF2-HMAC-SHA256 (600.000 iterações, sal por conta); o token tem
   256 bits e o banco guarda só o SHA-256 dele. O segredo aparece uma vez.
 - Login limitado a 8 tentativas/min por IP+usuário e cadastro a 5/min por IP
@@ -181,7 +188,7 @@ curl -s -X POST http://IP:8080/api/v1/apps/com.fossify.calendar/atena_7f3a9c \
 | `ATENA_MAX_RECORD_KB` | `512` | Tamanho máximo de um registro do store universal |
 | `ATENA_MAX_BLOB_MB` | `256` | Tamanho máximo de um arquivo enviado ao store |
 | `ATENA_MAX_SNAPSHOT_KB` | `8192` | Tamanho máximo de um snapshot de stream universal |
-| `ATENA_SIGNUP` | `controlled` | `controlled` (só o admin cria conta) ou `public` (cadastro aberto) |
+| `ATENA_SIGNUP` | `controlled` | Valor **inicial** do cadastro público no primeiro boot; depois disso vale o interruptor de `/admin/cadastro` |
 | `ATENA_PASSWORD_MIN` | `10` | Tamanho mínimo da senha de conta (6–256) |
 
 Os nomes antigos (`JOTTER_PORT`, `JOTTER_HOST_PORT`, `JOTTER_DATA_DIR`,
@@ -198,6 +205,27 @@ docker compose exec atena-hub sh -c 'cat /data/atena-hub.db' > atena-hub-backup.
 ```
 
 ---
+
+## Sua conta (`/conta`)
+
+A mesma conta que os apps usam, vista pelo dono no navegador. O login é
+usuário/senha da conta (não a credencial de administrador):
+
+| Tela | Rota | O que mostra |
+| --- | --- | --- |
+| Resumo | `/conta` | quantos aparelhos estão presentes, tokens ativos, apps e volume guardado |
+| Aparelhos | `/conta/aparelhos` | quem mandou presença nos últimos minutos: nome, id, endereço local e quando |
+| Tokens | `/conta/tokens` | um token por aparelho; criar (o valor aparece uma vez) e revogar |
+| Apps | `/conta/apps` | cada snapshot da conta: `app_id`, `atena_id`, contrato, revisão, tamanho e estado |
+
+- A sessão é um cookie assinado (`atena_conta`), `HttpOnly`, `SameSite=Strict`,
+  30 dias. A chave é derivada do hash da senha: redefinir a senha (aqui ou no
+  `/admin`) encerra todas as sessões abertas.
+- `/sair` descarta a sessão do navegador. **Não** revoga o token do app — para
+  isso, use a tela Tokens.
+- Uma conta só revoga os próprios tokens: o `POST` confere o dono antes de agir.
+- `POST` de outra origem (`Sec-Fetch-Site: cross-site`) responde 403, e o login
+  é limitado a 10 tentativas/min por IP.
 
 ## Administração (`/admin`)
 
@@ -222,24 +250,28 @@ Duas formas de entrar, com a mesma credencial:
   Perdeu? Defina novos valores e rode `docker compose up -d` de novo.
 - Login limitado a 8 tentativas/min por IP; `Secure` só é marcado quando o
   servidor realmente vê https (`X-Forwarded-Proto` do proxy).
-- A página não se recarrega sozinha (isso puxava a rolagem para o topo). O botão
-  **Atualizar** recarrega e o topo mostra a hora dos dados.
+- As telas não se recarregam sozinhas e não usam JavaScript: um link ou um
+  formulário é a única forma de mudar o que está na tela.
 
-O que a página mostra:
+O painel tem **uma tela por assunto**, com a navegação fixa à esquerda: nenhuma
+tela empilha todas as outras. Em celular a navegação vira uma faixa no topo.
 
-| Bloco | Conteúdo |
-| --- | --- |
-| Visão geral | cartões agrupados: sincronização (contas, dispositivos, streams), conteúdo (notas, eventos) e armazenamento (registros, arquivos, tokens ativos) |
-| Dispositivos | nome, id, IP, último sync (relativo e absoluto), último stream, itens enviados/baixados, volume em KB/MB, token usado, nº de rodadas |
-| Últimas sincronizações | uma linha por sync: quando, aparelho, stream (`notas`/`agenda`/`agenda-timers`/`store:namespace/coleção`), itens enviados/baixados, bytes recebidos/devolvidos, IP e token |
-| Armazenamento universal | cada namespace/coleção que algum app criou: registros, removidos, volume, cursor e última escrita |
-| Contas | usuários do Protocolo v1: nome, papel, data de criação, estado e botões de desativar/redefinir senha |
-| Tokens de conta | tokens de cada usuário: rótulo, prefixo mascarado, criação, último uso e revogação |
-| Streams universais | cada `(app_id, atena_id)` existente: conta dona, contrato, revisão, tamanho, última escrita e tombstone |
-| Tokens | rótulo, prefixo mascarado, escopo de namespaces, data de criação, estado (ativo/revogado) e botão de revogar |
-| Novo token | cria um token com escopo opcional para um cliente e mostra o valor **uma única vez** |
-| Nova conta | cria um usuário do Protocolo v1 com papel `user`/`admin`; a senha inicial aparece uma vez |
-| Novo token de conta | gera um token por aparelho para um usuário e mostra o valor uma única vez |
+| Tela | Rota | O que mostra |
+| --- | --- | --- |
+| Visão geral | `/admin` | só os totais: contas, dispositivos, streams, tokens, conteúdo e armazenamento |
+| Contas | `/admin/contas` | usuários do Protocolo v1 (papel, criação, estado, streams, tokens), com criar/desativar/redefinir senha |
+| Cadastro | `/admin/cadastro` | interruptor do cadastro público: abrir/fechar na hora, sem reiniciar |
+| Dispositivos | `/admin/dispositivos` | nome, id, IP, último sync (relativo e absoluto), último stream, enviados/baixados, volume, token e nº de rodadas |
+| Atividade | `/admin/atividade` | uma linha por sync: quando, aparelho, stream (`notas`/`agenda`/`agenda-timers`/`store:namespace/coleção`), itens, bytes, IP e token |
+| Streams | `/admin/streams` | cada `(app_id, atena_id)`: conta dona, contrato, revisão, tamanho, última escrita e tombstone |
+| Armazenamento | `/admin/armazenamento` | cada namespace/coleção: registros, removidos, volume, cursor e última escrita |
+| Tokens | `/admin/tokens` | tokens de conta (aparelho, prefixo mascarado, criação, último uso), com criar e revogar |
+| Tokens de cliente | `/admin/tokens-clientes` | tokens de dispositivo do caminho legado, com escopo e revogação |
+
+Cada formulário grava e **redireciona para a própria tela** (padrão
+POST-redirect-GET): recarregar a página nunca reenvia o formulário, e o
+resultado aparece como um aviso no topo. A única exceção é a criação de token,
+que responde com uma tela de um assunto só — o segredo aparece **uma vez**.
 
 ### Tokens
 
@@ -486,7 +518,7 @@ Todas as rotas `/api/*` exigem `Authorization: Bearer <token>` (ou
 | `GET` | `/api/v1/ping` | Valida URL + token |
 | `GET` | `/api/v1/auth/mode` | Modo de cadastro e senha mínima |
 | `POST` | `/api/v1/auth/login` | Login → token novo do aparelho |
-| `POST` | `/api/v1/auth/register` | Cadastro (só com `ATENA_SIGNUP=public`) |
+| `POST` | `/api/v1/auth/register` | Cadastro (só com o cadastro público aberto em `/admin/cadastro`) |
 | `POST` | `/api/v1/auth/logout` | Revoga o token atual |
 | `GET` | `/api/v1/me` | Conta do token + streams |
 | `GET` | `/api/v1/apps` | Streams universais da conta |
@@ -517,18 +549,33 @@ Todas as rotas `/api/*` exigem `Authorization: Bearer <token>` (ou
 | `HEAD` | `/api/v1/blobs/{ns}/{nome}` | Metadados de um arquivo |
 | `DELETE` | `/api/v1/blobs/{ns}/{nome}` | Remove um arquivo |
 | `GET` | `/api/v1/blobs?namespace={ns}` | Lista metadados dos arquivos |
-| `GET` | `/` | Página inicial: o que o hub é, ferramentas, como conectar e botões de cadastro/`/admin` |
-| `GET` | `/admin` | Painel de acompanhamento (cookie de sessão ou Basic auth de `ADMIN_USER`) |
+| `GET` | `/` | Página inicial curta: o que o hub é e como começar |
+| `GET` | `/como-funciona`, `/ferramentas`, `/conectar`, `/protocolo`, `/sobre` | uma página por assunto, com o mesmo cabeçalho |
+| `GET`/`POST` | `/signup` | Cadastro em HTML (403 com o cadastro público fechado) |
+| `GET`/`POST` | `/entrar` | Login da conta no navegador; grava o cookie de `/conta` |
+| `GET` | `/conta` | Resumo da conta autenticada |
+| `GET` | `/conta/aparelhos` | Presença dos aparelhos da conta |
+| `GET`/`POST` | `/conta/tokens` | Lista e cria tokens da conta (valor mostrado uma vez) |
+| `POST` | `/conta/tokens/{id}/revogar` | Revoga um token da própria conta |
+| `GET` | `/conta/apps` | Snapshots da conta |
+| `GET` | `/sair` | Encerra a sessão do navegador |
+| `GET` | `/admin` | Visão geral (cookie de sessão ou Basic auth de `ADMIN_USER`) |
 | `GET`/`POST` | `/admin/login` | Formulário de entrada do painel; grava o cookie de sessão |
 | `GET`/`POST` | `/admin/logout` | Encerra a sessão (cookie) ou pede as credenciais de novo (Basic) |
-| `POST` | `/admin/tokens` | Cria um token (`label`, `scope`) e mostra o valor uma vez |
-| `POST` | `/admin/tokens/{id}/revoke` | Revoga um token na hora |
-| `POST` | `/admin/users` | Cria uma conta (`username`, `password`, `role`) |
-| `POST` | `/admin/users/{id}/disable` | Ativa/desativa uma conta |
-| `POST` | `/admin/users/{id}/password` | Redefine a senha de uma conta |
-| `POST` | `/admin/user-tokens` | Cria um token de conta e mostra o valor uma vez |
-| `POST` | `/admin/user-tokens/{id}/revoke` | Revoga um token de conta |
-| `GET` | `/admin/logout` | Descarta as credenciais em cache do navegador |
+| `GET` | `/admin/contas` | Contas do Protocolo v1 e o formulário que cria uma |
+| `GET` | `/admin/cadastro` | Interruptor do cadastro público e o estado atual |
+| `POST` | `/admin/cadastro/abrir` \| `/fechar` | Abre ou fecha o cadastro na hora (grava no banco) |
+| `POST` | `/admin/contas` | Cria uma conta (`username`, `password`) |
+| `POST` | `/admin/contas/{id}/desativar` | Ativa/desativa uma conta |
+| `POST` | `/admin/contas/{id}/senha` | Redefine a senha de uma conta |
+| `GET` | `/admin/dispositivos` | Aparelhos, último sync e volume |
+| `GET` | `/admin/atividade` | Últimas rodadas de sincronização |
+| `GET` | `/admin/streams` | Snapshots do Protocolo v1, com a conta dona |
+| `GET` | `/admin/armazenamento` | Coleções do armazenamento universal |
+| `GET`/`POST` | `/admin/tokens` | Lista e cria tokens de conta (valor mostrado uma vez) |
+| `POST` | `/admin/tokens/{id}/revogar` | Revoga um token de conta |
+| `GET`/`POST` | `/admin/tokens-clientes` | Lista e cria tokens de dispositivo (legado) |
+| `POST` | `/admin/tokens-clientes/{id}/revogar` | Revoga um token de dispositivo |
 
 Exemplo:
 

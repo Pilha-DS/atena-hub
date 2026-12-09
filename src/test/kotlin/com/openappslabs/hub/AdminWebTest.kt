@@ -98,7 +98,7 @@ class AdminWebTest {
         // A `WWW-Authenticate` here would make the browser open its own prompt
         // and the styled form would never appear.
         assertEquals(null, response.headers[HttpHeaders.WWWAuthenticate])
-        assertTrue(response.bodyAsText().contains("Entrar no painel"))
+        assertTrue(response.bodyAsText().contains("Painel do administrador"))
     }
 
     @Test
@@ -130,6 +130,15 @@ class AdminWebTest {
         val html = panel.bodyAsText()
         assertTrue(html.contains("Visão geral"), "panel body missing the overview")
         assertTrue(html.contains("Dispositivos"))
+        // One destination per screen: each section is its own route, not a
+        // block stacked on the overview.
+        for (section in listOf(
+            "contas", "dispositivos", "atividade", "streams",
+            "armazenamento", "tokens", "tokens-clientes"
+        )) {
+            val page = client.get("/admin/$section") { header(HttpHeaders.Cookie, cookie) }
+            assertEquals(HttpStatusCode.OK, page.status, "/admin/$section did not render")
+        }
     }
 
     @Test
@@ -156,7 +165,7 @@ class AdminWebTest {
     fun `posting without a session or from another site is refused`() = testApplication {
         installHub(adminUser = "admin", adminPassword = "senha-do-admin")
 
-        val anonymous = client.post("/admin/users") {
+        val anonymous = client.post("/admin/contas") {
             contentType(ContentType.Application.FormUrlEncoded)
             header("Sec-Fetch-Site", "same-origin")
             setBody("username=invasor&password=senha-boa-123")
@@ -169,7 +178,7 @@ class AdminWebTest {
         }
         val cookie = cookiesOf(login)
 
-        val crossSite = client.post("/admin/users") {
+        val crossSite = client.post("/admin/contas") {
             contentType(ContentType.Application.FormUrlEncoded)
             header(HttpHeaders.Cookie, cookie)
             header("Sec-Fetch-Site", "cross-site")

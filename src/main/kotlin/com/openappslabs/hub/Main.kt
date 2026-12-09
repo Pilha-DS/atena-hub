@@ -45,7 +45,7 @@ private val log = LoggerFactory.getLogger("AtenaHub")
 fun main() {
     val config = Config.fromEnv()
     val database = Database(config.databaseFile)
-    database.init(config.tokenOverride)
+    database.init(config.tokenOverride, config.signupDefaultOpen)
     val syncService = SyncService(database)
     val agendaSyncService = AgendaSyncService(database)
     val agendaTimersSyncService = AgendaTimersSyncService(database)
@@ -85,8 +85,10 @@ private fun printBanner(config: Config, database: Database) {
     }
     log.info(" tools: {}", Tools.all.joinToString { "${it.id} ${it.version}" })
     log.info(" store: universal (records + files), no release needed for a new app")
-    log.info(" app streams: /api/v1/apps (Atena Protocol v1, users: {}, signup: {})",
-        database.userCount(), config.signup)
+    log.info(
+        " app streams: /api/v1/apps (Atena Protocol v1, users: {}, signup: {})",
+        database.userCount(), if (database.signupOpen()) Config.SIGNUP_PUBLIC else Config.SIGNUP_CONTROLLED
+    )
     log.info("")
     log.info(" hub token (treat it like a password):")
     log.info("   {}", token)
@@ -154,6 +156,9 @@ internal fun Application.hubModule(
 
         // The landing page and the public signup form (Home.kt).
         homeRoutes(config, database)
+
+        // The account area: the same accounts, seen by their owner (Account.kt).
+        accountRoutes(config, database, appStreamService)
 
         // The admin screen is HTML and lives outside /api: it authenticates
         // with ADMIN_USER/ADMIN_PASSWORD, not with a client token.

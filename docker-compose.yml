@@ -27,8 +27,10 @@ services:
       # Universal streams (Atena Protocol v1): one opaque snapshot per
       # (app_id, atena_id). Big binaries belong in the blob routes.
       ATENA_MAX_SNAPSHOT_KB: ${ATENA_MAX_SNAPSHOT_KB:-8192}
-      # `controlled` (default): only the admin creates accounts in /admin.
-      # `public`: /api/v1/auth/register is open to anyone.
+      # Seed of the signup gate at the first boot. `controlled`: only the admin
+      # creates accounts in /admin. `public`: /api/v1/auth/register is open.
+      # After the first boot the operator decides in /admin/cadastro, and this
+      # value is ignored — a restart does not reopen or close the gate.
       ATENA_SIGNUP: ${ATENA_SIGNUP:-controlled}
       ATENA_PASSWORD_MIN: ${ATENA_PASSWORD_MIN:-10}
     volumes:

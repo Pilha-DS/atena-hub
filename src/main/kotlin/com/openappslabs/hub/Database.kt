@@ -48,8 +48,19 @@ class Database(private val file: Path) {
     @Volatile
     private var lastPurge: Long = 0L
 
+    /**
+     * Whether anyone may create an account right now.
+     *
+     * The environment only *seeds* this on the first boot; after that the
+     * operator owns it from `/admin/cadastro`, and the answer survives a
+     * restart. A volatile field keeps the check free of a database round trip
+     * on every page that renders the header.
+     */
+    @Volatile
+    private var signupOpen: Boolean = false
+
     /** Creates the schema when needed and resolves the sync token. */
-    fun init(tokenOverride: String?) {
+    fun init(tokenOverride: String?, signupDefault: Boolean = false) {
         file.toAbsolutePath().parent?.let { Files.createDirectories(it) }
         open().use { connection ->
             connection.createStatement().use { it.execute("PRAGMA journal_mode=WAL") }
@@ -75,6 +86,20 @@ class Database(private val file: Path) {
             if (meta(connection, KEY_CREATED) == null) {
                 setMeta(connection, KEY_CREATED, System.currentTimeMillis().toString())
             }
+            /*
+             * The environment seeds the signup gate only once. From then on it
+             * is a stored decision: an admin who closes the gate expects it to
+             * stay closed after a restart, even with ATENA_SIGNUP=public still
+             * in the compose file. An older deployment that had the variable
+             * set gets it as the initial value here.
+             */
+            val storedSignup = meta(connection, KEY_SIGNUP)
+            signupOpen = if (storedSignup != null) {
+                storedSignup == VALUE_SIGNUP_PUBLIC
+            } else {
+                setMeta(connection, KEY_SIGNUP, if (signupDefault) VALUE_SIGNUP_PUBLIC else VALUE_SIGNUP_CONTROLLED)
+                signupDefault
+            }
             // The multiuser tables need an owner before the first request: the
             // token already printed to the clients must keep working on the
             // universal streams, tied to an account the admin can manage.
@@ -89,6 +114,25 @@ class Database(private val file: Path) {
 
     /** Id of the account that owns the boot token. */
     fun ownerUserId(): Long = ownerUserId
+
+    /** Whether `/signup` and `POST /api/v1/auth/register` accept new accounts. */
+    fun signupOpen(): Boolean = signupOpen
+
+    /**
+     * Opens or closes the public signup. Takes effect on the next request —
+     * no restart — and is written to the database so it survives one.
+     */
+    fun setSignupOpen(open: Boolean) {
+        write { connection ->
+            setMeta(
+                connection,
+                KEY_SIGNUP,
+                if (open) VALUE_SIGNUP_PUBLIC else VALUE_SIGNUP_CONTROLLED
+            )
+        }
+        signupOpen = open
+        log.info("public signup {}", if (open) "opened" else "closed")
+    }
 
     /**
      * Creates the owner account and links the boot token to it, once.
@@ -663,6 +707,45 @@ class Database(private val file: Path) {
         ) { it.getInt(1) } ?: 0
     }
 
+    /**
+     * The stored hash of one account, used as the key of its session cookie:
+     * a password reset then logs every open session out, which is what the
+     * person who reset it expects.
+     */
+    fun passwordHashOf(userId: Long): String? = read { connection ->
+        connection.query("SELECT password_hash FROM users WHERE id = ?", userId) { it.getString(1) }
+    }
+
+    /** Tokens of a single account, for the account's own screen. */
+    fun userTokensFor(connection: Connection, userId: Long): List<UserTokenDto> = connection.queryList(
+        """
+        SELECT t.id, t.user_id, u.username, t.label, t.token_hash, t.created_at,
+               t.last_used_at, t.revoked
+        FROM user_tokens t
+        JOIN users u ON u.id = t.user_id
+        WHERE t.user_id = ?
+        ORDER BY t.created_at DESC
+        LIMIT 100
+        """.trimIndent(),
+        userId
+    ) { row ->
+        UserTokenDto(
+            id = row.getLong(1),
+            userId = row.getLong(2),
+            username = row.getString(3),
+            label = row.getString(4),
+            prefix = maskHash(row.getString(5)),
+            createdAt = row.getLong(6),
+            lastUsedAt = row.getLong(7),
+            revoked = row.getInt(8) != 0
+        )
+    }
+
+    /** Whose token this is; the account screen revokes only its own. */
+    fun userTokenOwner(id: Long): Long? = read { connection ->
+        connection.query("SELECT user_id FROM user_tokens WHERE id = ?", id) { it.getLong(1) }
+    }
+
     /** Creates a token for one appliance; the secret is only in the result. */
     fun createUserToken(userId: Long, label: String, scope: String = ""): UserTokenDto? {
         val username = read { connection ->
@@ -1084,6 +1167,11 @@ class Database(private val file: Path) {
         private val DUMMY_PASSWORD_HASH = PasswordHash.hash("atena-hub-timing-pad")
 
         private const val KEY_CREATED = "created_at"
+
+        /** Stored runtime answer for "may anyone sign up?"; the env only seeds it. */
+        private const val KEY_SIGNUP = "signup_mode"
+        private const val VALUE_SIGNUP_PUBLIC = "public"
+        private const val VALUE_SIGNUP_CONTROLLED = "controlled"
         private const val TOMBSTONE_DAYS = 180L
         private const val ACTIVITY_DAYS = 30L
         private const val PURGE_INTERVAL_MS = 60L * 60L * 1000L

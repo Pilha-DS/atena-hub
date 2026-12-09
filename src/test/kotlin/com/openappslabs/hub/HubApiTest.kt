@@ -59,7 +59,7 @@ class HubApiTest {
             passwordMin = passwordMin
         )
         val database = Database(config.databaseFile)
-        database.init(config.tokenOverride)
+        database.init(config.tokenOverride, config.signupDefaultOpen)
         val service = AppStreamService(database, config.maxSnapshotBytes)
         val blobs = BlobStore(config.blobDir, config.maxBlobBytes)
         application {

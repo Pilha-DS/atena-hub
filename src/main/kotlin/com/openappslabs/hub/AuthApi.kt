@@ -56,7 +56,7 @@ fun Route.authApi(config: Config, database: Database) {
         call.noStore()
         call.respond(
             SignupModeResponse(
-                signup = config.signup,
+                signup = if (database.signupOpen()) Config.SIGNUP_PUBLIC else Config.SIGNUP_CONTROLLED,
                 passwordMin = config.passwordMin,
                 serverTime = System.currentTimeMillis()
             )
@@ -101,7 +101,7 @@ fun Route.authApi(config: Config, database: Database) {
 
     post("/auth/register") {
         call.noStore()
-        if (config.signup != Config.SIGNUP_PUBLIC) {
+        if (!database.signupOpen()) {
             call.respond(
                 HttpStatusCode.Forbidden,
                 ErrorResponse("signup is controlled: ask the administrator for an account")
@@ -164,7 +164,7 @@ fun Route.authApi(config: Config, database: Database) {
                 role = user.role,
                 streams = database.streamCount(user.id),
                 tokens = database.tokenCount(user.id),
-                signup = config.signup,
+                signup = if (database.signupOpen()) Config.SIGNUP_PUBLIC else Config.SIGNUP_CONTROLLED,
                 serverTime = System.currentTimeMillis()
             )
         )

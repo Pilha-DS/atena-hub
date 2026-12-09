@@ -58,10 +58,17 @@ data class Config(
     val maxBlobBytes: Long = 256L * 1024L * 1024L,
     /** A universal stream is a state snapshot, not a backup: keep it bounded. */
     val maxSnapshotBytes: Long = 8L * 1024L * 1024L,
-    /** `controlled` = only the admin creates accounts; `public` = open signup. */
+    /**
+     * Only the *initial* value of the signup gate. On the first boot the hub
+     * stores it in the database; after that `/admin/cadastro` decides, so a
+     * restart no longer reopens or recloses anything.
+     */
     val signup: String = SIGNUP_CONTROLLED,
     val passwordMin: Int = 10
 ) {
+    /** Whether the configured default is an open signup. */
+    val signupDefaultOpen: Boolean
+        get() = signup == SIGNUP_PUBLIC
     /**
      * The admin screen only exists when both credentials are configured.
      * Without them `/admin` answers 404, so a deployment that never set the
