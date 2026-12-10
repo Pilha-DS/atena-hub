@@ -36,7 +36,11 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.pingPeriod
+import io.ktor.server.websocket.timeout
 import kotlinx.serialization.json.Json
+import kotlin.time.Duration.Companion.seconds
 import org.slf4j.LoggerFactory
 import org.slf4j.event.Level
 
@@ -113,6 +117,10 @@ internal fun Application.hubModule(
     blobs: BlobStore,
     config: Config
 ) {
+    // One registry for the whole application: the relay POST has to find the
+    // socket opened by the GET-side device, and both live in this module.
+    val relaySockets = RelaySockets()
+
     install(ContentNegotiation) {
         json(
             Json {
@@ -125,6 +133,14 @@ internal fun Application.hubModule(
     install(CallLogging) {
         level = Level.INFO
         filter { call -> call.request.path().startsWith("/api/") }
+    }
+    // Live relay inbox. A device that holds this socket is woken by the hub
+    // instead of polling; the queue stays as the offline buffer. The ping keeps
+    // the connection alive through Cloudflare and through idle NAT timeouts.
+    install(WebSockets) {
+        pingPeriod = 30.seconds
+        timeout = 90.seconds
+        maxFrameSize = MAX_FRAME_CHARS + 4_096L
     }
     install(StatusPages) {
         // A client sending malformed JSON is a client bug, not a server crash.
@@ -173,7 +189,7 @@ internal fun Application.hubModule(
             authApi(config, database)
             appStreamsApi(config, database, appStreamService, blobs)
             // Remote P2P: presence, rendezvous and the relay fallback.
-            presenceApi(config, database)
+            presenceApi(config, database, relaySockets)
 
             get("/ping") {
                 if (!call.requireToken(database)) return@get

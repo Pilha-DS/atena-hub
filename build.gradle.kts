@@ -27,6 +27,8 @@ dependencies {
     implementation("io.ktor:ktor-serialization-kotlinx-json:3.0.3")
     implementation("io.ktor:ktor-server-status-pages:3.0.3")
     implementation("io.ktor:ktor-server-call-logging:3.0.3")
+    // Live relay inbox: a device keeps one socket open instead of polling.
+    implementation("io.ktor:ktor-server-websockets:3.0.3")
 
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.xerial:sqlite-jdbc:3.47.1.0")

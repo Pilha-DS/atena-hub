@@ -536,6 +536,16 @@ Todas as rotas `/api/*` exigem `Authorization: Bearer <token>` (ou
 | `POST` | `/api/v1/relay/{deviceId}` | Enfileira frame opaco (fallback quando o direto falha) |
 | `GET` | `/api/v1/relay/{deviceId}` | Retira frames endereçados ao aparelho |
 | `DELETE` | `/api/v1/relay/{deviceId}` | Confirma (ack) até um id |
+| `WS` | `/api/v1/relayws?deviceId=&since=` | Acorda o aparelho no mesmo instante em que o frame é enfileirado |
+
+O socket é um atalho, não a garantia: o `POST` grava na fila **antes** de
+empurrar, então um socket que cai custa uma reconexão (que recebe o acumulado
+desde o último `since`), nunca um comando perdido. O `GET` e o `DELETE`
+continuam valendo — o cliente trata o que chega pelo socket exatamente como
+trata o que viria do pull, e confirma pelo mesmo ack.
+
+O `deviceId` vai na query, e não no caminho, porque o roteador do Ktor não
+resolve `{param}` dentro de `webSocket(path)`.
 | `GET` | `/api/v1/tools/jotter/notes` | Leitura das notas (busca por `q`, `category`, `limit`) |
 | `GET` | `/api/v1/tools/jotter/notes/{uuid}` | Uma nota |
 | `POST` | `/api/v1/tools/agenda/sync` | Push + pull dos eventos da Agenda |

@@ -16,12 +16,15 @@
 
 package com.openappslabs.hub
 
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.plugins.websocket.webSocket
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.put
 import io.ktor.client.request.setBody
+import io.ktor.client.request.url
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -29,6 +32,9 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
+import io.ktor.websocket.Frame
+import io.ktor.websocket.readText
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -315,4 +321,65 @@ class HubApiTest {
         }
         assertEquals(HttpStatusCode.PayloadTooLarge, tooLarge.status)
     }
+
+    @Test
+    fun `relay socket replays the backlog and wakes on a new frame`() = testApplication {
+        val fixture = installHub()
+        val ana = assertNotNull(fixture.database.createUser("ana", "senha-boa-123")).id
+        val anaToken = assertNotNull(assertNotNull(fixture.database.createUserToken(ana, "ana")).secret)
+
+        suspend fun push(): HttpStatusCode = client.post("/api/v1/relay/atena_phone") {
+            header(HttpHeaders.Authorization, auth(anaToken))
+            contentType(ContentType.Application.Json)
+            setBody("""{"fromDeviceId":"atena_pc","kind":"appreq","payload":"{\"op\":\"list\"}","ttlSeconds":60}""")
+        }.status
+
+        // Queued while no device is listening: the handshake has to hand it
+        // over, otherwise the gap between pull and socket would lose a frame.
+        assertEquals(HttpStatusCode.Accepted, push())
+
+        val socketClient = createClient { install(WebSockets) }
+        withTimeout(10_000) {
+            socketClient.webSocket({
+                url("/api/v1/relayws?deviceId=atena_phone")
+                header(HttpHeaders.Authorization, auth(anaToken))
+            }) {
+                val backlog = Json.parseToJsonElement((incoming.receive() as Frame.Text).readText())
+                    .jsonObject["frames"]!!.jsonArray
+                assertEquals(1, backlog.size, "the pending frame should arrive on connect")
+
+                val seq = backlog[0].jsonObject["seq"]!!.jsonPrimitive.content
+                val acked = client.delete("/api/v1/relay/atena_phone?through=$seq") {
+                    header(HttpHeaders.Authorization, auth(anaToken))
+                }
+                assertEquals(HttpStatusCode.OK, acked.status)
+
+                // A frame pushed while the socket is open must not wait for a
+                // poll: it is written straight to this connection.
+                assertEquals(HttpStatusCode.Accepted, push())
+                val live = Json.parseToJsonElement((incoming.receive() as Frame.Text).readText())
+                    .jsonObject["frames"]!!.jsonArray
+                assertEquals(1, live.size, "the pushed frame should arrive without a poll")
+                assertEquals("atena_pc", live[0].jsonObject["fromDeviceId"]!!.jsonPrimitive.content)
+            }
+        }
+    }
+
+    @Test
+    fun `relay socket refuses an anonymous handshake`() = testApplication {
+        installHub()
+        val socketClient = createClient { install(WebSockets) }
+        withTimeout(10_000) {
+            runCatching {
+                socketClient.webSocket({ url("/api/v1/relayws?deviceId=atena_phone") }) {
+                    // The hub closes right after the upgrade, so nothing may
+                    // arrive here — a frame would be a leak to an anonymous
+                    // caller.
+                    val leaked = runCatching { incoming.receive() }.getOrNull()
+                    assertNull(leaked, "an anonymous socket must not receive frames")
+                }
+            }
+        }
+    }
+
 }
