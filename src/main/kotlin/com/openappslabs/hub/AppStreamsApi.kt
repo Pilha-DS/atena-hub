@@ -107,6 +107,8 @@ fun Route.appStreamsApi(
                     call.respond(HttpStatusCode.PayloadTooLarge, ErrorResponse("snapshot too large"))
                 PushResult.Invalid ->
                     call.respond(HttpStatusCode.BadRequest, ErrorResponse("invalid contract"))
+                PushResult.InvalidSecureEnvelope ->
+                    call.respond(HttpStatusCode.BadRequest, ErrorResponse("invalid secure envelope"))
             }
         }
 

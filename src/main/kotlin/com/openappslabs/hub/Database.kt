@@ -493,6 +493,8 @@ class Database(private val file: Path) {
                 origin_device_id TEXT NOT NULL DEFAULT '',
                 deleted INTEGER NOT NULL DEFAULT 0,
                 deleted_at INTEGER NOT NULL DEFAULT 0,
+                security_profile TEXT NOT NULL DEFAULT 'LEGACY',
+                security_version INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, app_id, atena_id)
             )
             """.trimIndent(),
@@ -562,7 +564,71 @@ class Database(private val file: Path) {
             )
             """.trimIndent(),
             "CREATE INDEX IF NOT EXISTS index_relay_frames_target ON relay_frames (user_id, to_device_id, seq)",
-            "CREATE INDEX IF NOT EXISTS index_relay_frames_expiry ON relay_frames (expires_at)"
+            "CREATE INDEX IF NOT EXISTS index_relay_frames_expiry ON relay_frames (expires_at)",
+            // Security Core: pinned authority public key, opaque signed records,
+            // TOTP second factor, zero-knowledge recovery vault and audit trail.
+            """
+            CREATE TABLE IF NOT EXISTS security_authority (
+                user_id INTEGER PRIMARY KEY,
+                account_id TEXT NOT NULL DEFAULT '',
+                authority_id TEXT NOT NULL DEFAULT '',
+                authority_epoch INTEGER NOT NULL DEFAULT 1,
+                public_key TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS security_records (
+                user_id INTEGER NOT NULL,
+                record_id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT '',
+                payload TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, record_id)
+            )
+            """.trimIndent(),
+            "CREATE INDEX IF NOT EXISTS index_security_records_kind ON security_records (user_id, kind)",
+            """
+            CREATE TABLE IF NOT EXISTS security_totp (
+                user_id INTEGER PRIMARY KEY,
+                secret TEXT NOT NULL DEFAULT '',
+                confirmed INTEGER NOT NULL DEFAULT 0,
+                backup_hashes TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS recovery_vaults (
+                user_id INTEGER PRIMARY KEY,
+                vault_json TEXT NOT NULL,
+                vault_id TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 0,
+                authority_epoch INTEGER NOT NULL DEFAULT 0,
+                policy_version INTEGER NOT NULL DEFAULT 0,
+                payload_sha256 TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS recovery_requests (
+                request_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                consumed_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+            "CREATE INDEX IF NOT EXISTS index_recovery_requests_user ON recovery_requests (user_id, expires_at)",
+            """
+            CREATE TABLE IF NOT EXISTS security_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            "CREATE INDEX IF NOT EXISTS index_security_audit_user ON security_audit (user_id, at)"
         )
         connection.createStatement().use { statement ->
             statements.forEach(statement::execute)
@@ -570,6 +636,8 @@ class Database(private val file: Path) {
         // Additive migrations for databases created before these columns
         // existed: SQLite has no "ADD COLUMN IF NOT EXISTS", so check first.
         ensureColumn(connection, "tokens", "scope", "TEXT NOT NULL DEFAULT ''")
+        ensureColumn(connection, "app_streams", "security_profile", "TEXT NOT NULL DEFAULT 'LEGACY'")
+        ensureColumn(connection, "app_streams", "security_version", "INTEGER NOT NULL DEFAULT 0")
     }
 
     /** Adds [column] to [table] when an older database does not have it yet. */

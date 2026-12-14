@@ -47,7 +47,7 @@ class AppStreamService(
         connection.queryList(
             """
             SELECT app_id, atena_id, contract, revision, updated_at, size, deleted, server_time,
-                   origin_device_id
+                   origin_device_id, security_profile, security_version
             FROM app_streams
             WHERE user_id = ?
             ORDER BY updated_at DESC
@@ -64,7 +64,9 @@ class AppStreamService(
                 sizeBytes = it.getLong(6),
                 originDeviceId = it.getString(9) ?: "",
                 deleted = it.getInt(7) != 0,
-                serverTime = it.getLong(8)
+                serverTime = it.getLong(8),
+                securityProfile = it.getString(10) ?: StreamSecurityRules.LEGACY,
+                securityVersion = it.getInt(11)
             )
         }
     }
@@ -79,7 +81,7 @@ class AppStreamService(
         connection.queryList(
             """
             SELECT app_id, atena_id, contract, revision, updated_at, size, deleted, server_time,
-                   origin_device_id
+                   origin_device_id, security_profile, security_version
             FROM app_streams
             ORDER BY updated_at DESC
             LIMIT 200
@@ -94,7 +96,9 @@ class AppStreamService(
                 sizeBytes = it.getLong(6),
                 originDeviceId = it.getString(9) ?: "",
                 deleted = it.getInt(7) != 0,
-                serverTime = it.getLong(8)
+                serverTime = it.getLong(8),
+                securityProfile = it.getString(10) ?: StreamSecurityRules.LEGACY,
+                securityVersion = it.getInt(11)
             )
         }
     }
@@ -132,9 +136,35 @@ class AppStreamService(
             return PushResult.TooLarge
         }
 
+        val incomingProfile = StreamSecurityRules.normalizeProfile(request.securityProfile)
+            ?: return PushResult.InvalidSecureEnvelope
+
         return database.write { connection ->
             val current = load(connection, userId, appId, atenaId)
             val now = System.currentTimeMillis()
+
+            // 0. Security profile: once SECURE, reject downgrades and malformed
+            //    secure envelopes before contract/revision rules can be bypassed.
+            val security = StreamSecurityRules.check(
+                existingProfileRaw = current?.dto?.securityProfile,
+                existingVersion = current?.dto?.securityVersion ?: 0,
+                incomingProfileRaw = incomingProfile,
+                incomingVersion = request.securityVersion,
+                data = data
+            )
+            when (security) {
+                StreamSecurityRuleResult.DOWNGRADE_REJECTED -> {
+                    val winner = current?.dto
+                    if (winner == null) return@write PushResult.InvalidSecureEnvelope
+                    return@write PushResult.Conflict(
+                        reason = "security downgrade rejected",
+                        stream = winner
+                    )
+                }
+                StreamSecurityRuleResult.INVALID_SECURE_ENVELOPE ->
+                    return@write PushResult.InvalidSecureEnvelope
+                StreamSecurityRuleResult.OK -> Unit
+            }
 
             // 1. Contract: the hub cannot migrate an opaque payload, so a
             //    different format is a conflict the app must resolve.
@@ -172,8 +202,8 @@ class AppStreamService(
                 """
                 INSERT INTO app_streams(user_id, app_id, atena_id, contract, revision, content_type,
                                         data, digest, size, updated_at, server_time, origin_device_id,
-                                        deleted, deleted_at)
-                VALUES(?,?,?,?,?,'application/json',?,?,?,?,?,?,0,0)
+                                        deleted, deleted_at, security_profile, security_version)
+                VALUES(?,?,?,?,?,'application/json',?,?,?,?,?,?,0,0,?,?)
                 ON CONFLICT(user_id, app_id, atena_id) DO UPDATE SET
                     contract = excluded.contract,
                     revision = excluded.revision,
@@ -184,11 +214,14 @@ class AppStreamService(
                     server_time = excluded.server_time,
                     origin_device_id = excluded.origin_device_id,
                     deleted = 0,
-                    deleted_at = 0
+                    deleted_at = 0,
+                    security_profile = excluded.security_profile,
+                    security_version = excluded.security_version
                 """.trimIndent(),
                 userId, appId, atenaId, request.contract, revision,
                 encoded, sha256Hex(bytes ?: ByteArray(0)), bytes?.size ?: 0,
-                incomingUpdated, now, incomingOrigin
+                incomingUpdated, now, incomingOrigin,
+                incomingProfile, request.securityVersion.coerceAtLeast(0)
             )
             recordActivity(connection, appId, atenaId, caller, remoteIp, request, bytesIn, pulled = false)
             log.info(
@@ -205,7 +238,9 @@ class AppStreamService(
                     serverTime = now,
                     originDeviceId = incomingOrigin,
                     deleted = false,
-                    data = data ?: Json.parseToJsonElement("null")
+                    data = data ?: Json.parseToJsonElement("null"),
+                    securityProfile = incomingProfile,
+                    securityVersion = request.securityVersion.coerceAtLeast(0)
                 )
             )
         }
@@ -285,7 +320,7 @@ class AppStreamService(
     private fun load(connection: Connection, userId: Long, appId: String, atenaId: String): Loaded? =
         connection.query(
             "SELECT app_id, atena_id, contract, revision, data, digest, updated_at, server_time, " +
-                "origin_device_id, deleted FROM app_streams " +
+                "origin_device_id, deleted, security_profile, security_version FROM app_streams " +
                 "WHERE user_id = ? AND app_id = ? AND atena_id = ?",
             userId, appId, atenaId
         ) { it.readStream() }
@@ -303,7 +338,9 @@ class AppStreamService(
                 serverTime = getLong("server_time"),
                 originDeviceId = getString("origin_device_id") ?: "",
                 deleted = deleted,
-                data = if (deleted || raw == null) null else parse(raw)
+                data = if (deleted || raw == null) null else parse(raw),
+                securityProfile = getString("security_profile") ?: StreamSecurityRules.LEGACY,
+                securityVersion = getInt("security_version")
             ),
             digest = getString("digest") ?: ""
         )
@@ -341,4 +378,6 @@ sealed interface PushResult {
     data object TooLarge : PushResult
 
     data object Invalid : PushResult
+
+    data object InvalidSecureEnvelope : PushResult
 }

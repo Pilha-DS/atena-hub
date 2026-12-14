@@ -187,6 +187,7 @@ internal fun Application.hubModule(
              * keep serving the clients that were already deployed.
              */
             authApi(config, database)
+            securityApi(database)
             appStreamsApi(config, database, appStreamService, blobs)
             // Remote P2P: presence, rendezvous and the relay fallback.
             presenceApi(config, database, relaySockets)

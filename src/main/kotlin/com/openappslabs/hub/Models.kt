@@ -455,7 +455,10 @@ data class AppStreamDto(
     val originDeviceId: String = "",
     val deleted: Boolean = false,
     /** The snapshot itself; `null` on a tombstone. */
-    val data: JsonElement? = null
+    val data: JsonElement? = null,
+    /** LEGACY, MIGRATING or SECURE; additive defaults keep old clients working. */
+    val securityProfile: String = "LEGACY",
+    val securityVersion: Int = 0
 )
 
 /** The same stream without the payload, for discovery and the admin screen. */
@@ -469,7 +472,9 @@ data class AppStreamSummaryDto(
     val sizeBytes: Long = 0L,
     val originDeviceId: String = "",
     val deleted: Boolean = false,
-    val serverTime: Long = 0L
+    val serverTime: Long = 0L,
+    val securityProfile: String = "LEGACY",
+    val securityVersion: Int = 0
 )
 
 @Serializable
@@ -489,7 +494,10 @@ data class AppStreamPushRequest(
     val baseRevision: Long? = null,
     val originDeviceId: String = "",
     val force: Boolean = false,
-    val data: JsonElement? = null
+    val data: JsonElement? = null,
+    val securityProfile: String = "LEGACY",
+    val securityVersion: Int = 0,
+    val operationId: String = ""
 )
 
 /** A 409 carries the winner, so the app merges without a second request. */
@@ -517,6 +525,116 @@ data class AppBlobListResponse(
     val appId: String = "",
     val atenaId: String = "",
     val blobs: List<AppBlobDto> = emptyList()
+)
+
+// ---------------------------------------------------------------------------
+// Security Core: authority, signed records, zero-knowledge recovery vault
+// ---------------------------------------------------------------------------
+
+@Serializable
+data class SecurityAuthorityDto(
+    val accountId: String = "",
+    val authorityId: String = "",
+    val authorityEpoch: Long = 1L,
+    val publicKey: String = "",
+    val updatedAt: Long = 0L
+)
+
+@Serializable
+data class SecurityRecordDto(
+    val recordId: String = "",
+    val kind: String = "",
+    val payload: String = "",
+    val createdAt: Long = 0L
+)
+
+@Serializable
+data class SecurityRecordsRequest(
+    val records: List<SecurityRecordDto> = emptyList()
+)
+
+@Serializable
+data class SecurityRecordsResponse(
+    val records: List<SecurityRecordDto> = emptyList()
+)
+
+@Serializable
+data class SecurityTotpSetupResponse(
+    val secret: String = "",
+    val otpauthUri: String = "",
+    val confirmed: Boolean = false
+)
+
+@Serializable
+data class SecurityTotpConfirmRequest(
+    val code: String = ""
+)
+
+@Serializable
+data class SecurityTotpConfirmResponse(
+    val enabled: Boolean = false,
+    val backupCodes: List<String> = emptyList()
+)
+
+@Serializable
+data class SecurityTotpStatusResponse(
+    val enabled: Boolean = false,
+    val backupCodesRemaining: Int = 0
+)
+
+@Serializable
+data class SecurityRecoveryRequest(
+    val code: String = ""
+)
+
+@Serializable
+data class SecurityRecoveryRequestResponse(
+    val requestId: String = "",
+    val expiresAt: Long = 0L
+)
+
+/** Encrypted vault as stored by the Hub; the server never sees plaintext or the secret. */
+@Serializable
+data class RecoveryVaultDto(
+    val format: String = "",
+    val accountId: String = "",
+    val vaultId: String = "",
+    val version: Long = 0L,
+    val authorityEpoch: Long = 0L,
+    val policyVersion: Int = 0,
+    val kdf: JsonElement? = null,
+    val nonce: String = "",
+    val ciphertext: String = "",
+    val payloadSha256: String = "",
+    val createdAt: Long = 0L
+)
+
+@Serializable
+data class RecoveryVaultCheckpointDto(
+    val accountId: String = "",
+    val vaultId: String = "",
+    val version: Long = 0L,
+    val authorityEpoch: Long = 0L,
+    val payloadSha256: String = "",
+    val updatedAt: Long = 0L
+)
+
+@Serializable
+data class RecoveryVaultResponse(
+    val vault: RecoveryVaultDto? = null,
+    val checkpoint: RecoveryVaultCheckpointDto? = null
+)
+
+@Serializable
+data class SecurityAuditEntryDto(
+    val action: String = "",
+    val detail: String = "",
+    val at: Long = 0L
+)
+
+@Serializable
+data class SecurityAuditResponse(
+    val entries: List<SecurityAuditEntryDto> = emptyList()
 )
 
 // ---------------------------------------------------------------------------
